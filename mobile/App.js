@@ -13,11 +13,12 @@ import {
   SafeAreaView,
   Switch,
   Share,
+  ActivityIndicator,
 } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import { Ionicons } from '@expo/vector-icons';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { auth } from './firebaseConfig';
+import { auth, db } from './firebaseConfig';
 import {
   signInWithEmailAndPassword,
   createUserWithEmailAndPassword,
@@ -27,6 +28,19 @@ import {
   deleteUser,
   onAuthStateChanged,
 } from 'firebase/auth';
+import {
+  collection,
+  addDoc,
+  updateDoc,
+  deleteDoc,
+  doc,
+  getDoc,
+  query,
+  orderBy,
+  onSnapshot,
+  serverTimestamp,
+  setDoc,
+} from 'firebase/firestore';
 
 const OPCOES_DIFICULDADE = ['TEA', 'TDAH', 'TOD', 'OUTROS'];
 const OPCOES_ESPECIALIDADE = [
@@ -48,53 +62,172 @@ const RELATOS_PADRAO = ['ACOLHEDORA', 'PACIENTE', 'HUMANIZADA'];
 const FILTROS_PROFISSIONAIS = ['TEA', 'TDAH', 'TOD'];
 const COR_CORACAO_VERMELHO = '#DC2626';
 
+const MENSAGENS_RESPIRO = [
+  'Respire fundo por 4 segundos, solte o ar devagar e solte os ombros. Você está fazendo o seu melhor hoje.',
+  'Não precisa resolver tudo agora. Escolha apenas o próximo passo possível para esta hora.',
+  'Cansar não significa falhar. Pedir pausa ou apoio também é cuidar de quem você ama.',
+];
+
+const TOPICOS_GUIAS = [
+  {
+    id: 'direitos',
+    titulo: 'Direitos e Benefícios',
+    resumo:
+      'Mantenha laudos médicos atualizados, relatórios terapêuticos e documentos escolares organizados para solicitações de saúde, educação e benefícios.',
+  },
+  {
+    id: 'escola',
+    titulo: 'Escola Inclusiva',
+    resumo:
+      'Solicite por escrito adaptações curriculares, mediador/apoio escolar quando indicado e registre combinados em reuniões pedagógicas.',
+  },
+  {
+    id: 'crises',
+    titulo: 'Sobrecarga Sensorial',
+    resumo:
+      'Reduza estímulos visuais e sonoros, ofereça um espaço calmo e use frases curtas e previsíveis até a criança recuperar o equilíbrio.',
+  },
+];
+
+const MODALIDADES_APOIO = {
+  individual: {
+    id: 'individual',
+    titulo: 'CONVERSA INDIVIDUAL',
+    descricao: 'Converse com uma mãe acolhedora.',
+    cor: '#7A9FB2',
+    icone: 'chatbubble-outline',
+    parceira: 'Escolha uma mãe online',
+    anonimaPorPadrao: false,
+    mensagemInicial:
+      'Oi! Estou por aqui. Como foi o seu dia hoje? Pode falar no seu tempo.',
+  },
+  grupo: {
+    id: 'grupo',
+    titulo: 'GRUPO DE APOIO',
+    descricao: 'Participe de uma roda com outras mães.',
+    cor: '#199E1F',
+    icone: 'people-outline',
+    parceira: 'Roda de Mães Atípicas',
+    anonimaPorPadrao: false,
+    mensagemInicial:
+      'Bem-vinda à roda! Aqui ninguém julga e todas entendem os desafios do dia a dia.',
+  },
+  anonima: {
+    id: 'anonima',
+    titulo: 'CONVERSA ANÔNIMA',
+    descricao: 'Converse sem mostrar o seu nome.',
+    cor: '#C5A55A',
+    icone: 'close-circle-outline',
+    parceira: 'Espaço de escuta anônima',
+    anonimaPorPadrao: true,
+    mensagemInicial:
+      'Sua identidade fica protegida nesta conversa. Sinta-se livre para desabafar.',
+  },
+};
+
 function criarFilhoVazio() {
   return {
     id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
     nome: '',
     dataNascimento: '', // formato DD/MM/AAAA
+    erroDataNascimento: '',
     idade: '',
     dificuldades: [],
     outraDificuldade: '',
   };
 }
 
-function calcularIdadeDeDataBR(dataStr) {
-  const match = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(dataStr.trim());
-  if (!match) return '';
+function formatarDataBR(valor) {
+  const digitos = (valor || '').replace(/\D/g, '').slice(0, 8);
+  if (digitos.length <= 2) return digitos;
+  if (digitos.length <= 4) return `${digitos.slice(0, 2)}/${digitos.slice(2)}`;
+  return `${digitos.slice(0, 2)}/${digitos.slice(2, 4)}/${digitos.slice(4)}`;
+}
+
+function validarDataNascimentoBR(dataStr) {
+  const texto = (dataStr || '').trim();
+  if (!texto) {
+    return { valida: false, erro: '', idade: '' };
+  }
+
+  const match = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(texto);
+  if (!match) {
+    return {
+      valida: false,
+      erro: 'Digite uma data completa no formato DD/MM/AAAA.',
+      idade: '',
+    };
+  }
 
   const dia = parseInt(match[1], 10);
   const mes = parseInt(match[2], 10);
   const ano = parseInt(match[3], 10);
 
-  if (mes < 1 || mes > 12 || dia < 1 || dia > 31) return '';
-
-  const hoje = new Date();
-  const nascimento = new Date(ano, mes - 1, dia);
-
-  if (
-    nascimento.getFullYear() !== ano ||
-    nascimento.getMonth() !== mes - 1 ||
-    nascimento.getDate() !== dia ||
-    nascimento > hoje
-  ) {
-    return '';
+  if (ano < 1900 || mes < 1 || mes > 12 || dia < 1 || dia > 31) {
+    return {
+      valida: false,
+      erro: 'Data de nascimento inválida.',
+      idade: '',
+    };
   }
 
-  let anos = hoje.getFullYear() - ano;
-  const diferencaMeses = hoje.getMonth() - (mes - 1);
-  if (diferencaMeses < 0 || (diferencaMeses === 0 && hoje.getDate() < dia)) {
+  const nascimento = new Date(ano, mes - 1, dia);
+  nascimento.setHours(0, 0, 0, 0);
+
+  const dataCalendarioValida =
+    nascimento.getFullYear() === ano &&
+    nascimento.getMonth() === mes - 1 &&
+    nascimento.getDate() === dia;
+
+  if (!dataCalendarioValida) {
+    return {
+      valida: false,
+      erro: 'Data de nascimento inválida.',
+      idade: '',
+    };
+  }
+
+  const hojeInicio = new Date();
+  hojeInicio.setHours(0, 0, 0, 0);
+
+  if (nascimento > hojeInicio) {
+    return {
+      valida: false,
+      erro: 'A data de nascimento não pode ser maior que a data atual.',
+      idade: '',
+    };
+  }
+
+  let anos = hojeInicio.getFullYear() - ano;
+  const diferencaMeses = hojeInicio.getMonth() - (mes - 1);
+  if (diferencaMeses < 0 || (diferencaMeses === 0 && hojeInicio.getDate() < dia)) {
     anos--;
   }
 
-  if (anos < 0) return '';
   if (anos === 0) {
-    let meses = (hoje.getFullYear() - ano) * 12 + (hoje.getMonth() - (mes - 1));
-    if (hoje.getDate() < dia) meses--;
-    return meses <= 0 ? 'Menos de 1 mês' : `${meses} ${meses === 1 ? 'mês' : 'meses'}`;
+    let meses = (hojeInicio.getFullYear() - ano) * 12 + (hojeInicio.getMonth() - (mes - 1));
+    if (hojeInicio.getDate() < dia) meses--;
+    return {
+      valida: true,
+      erro: '',
+      idade: meses <= 0 ? 'Menos de 1 mês' : `${meses} ${meses === 1 ? 'mês' : 'meses'}`,
+    };
   }
 
-  return `${anos} ${anos === 1 ? 'ano' : 'anos'}`;
+  return {
+    valida: true,
+    erro: '',
+    idade: `${anos} ${anos === 1 ? 'ano' : 'anos'}`,
+  };
+}
+
+function calcularIdadeDeDataBR(dataStr) {
+  return validarDataNascimentoBR(dataStr).idade;
+}
+
+function obterChatIndividualId(uidA, uidB) {
+  if (!uidA || !uidB) return '';
+  return [uidA, uidB].sort().join('_');
 }
 
 function mensagemErroAuth(code) {
@@ -112,7 +245,7 @@ function mensagemErroAuth(code) {
     case 'auth/too-many-requests':
       return 'Muitas tentativas seguidas. Aguarde alguns instantes e tente novamente.';
     case 'auth/email-already-in-use':
-      return 'Este e-mail já possui uma conta cadastrada.';
+      return 'Este e-mail e credenciais já estão cadastrados. Faça login para acessar.';
     case 'auth/weak-password':
       return 'A senha é muito fraca. Utilize pelo menos 6 caracteres.';
     case 'auth/network-request-failed':
@@ -129,40 +262,44 @@ function mensagemErroAuth(code) {
 const getChavePerfilUsuario = (uid) => `@bemvi:perfil:${uid || 'convidado'}`;
 
 export default function App() {
-  // 'welcome' | 'login' | 'cadastro' | 'cadastro_filhos' | 'editar_mae' | 'home' | 'perfil_excluido'
   const [telaAtual, setTelaAtual] = useState('welcome');
-  // 'inicio' | 'bem_vindo_mae' | 'apoio' | 'lista_profissionais' | 'profissionais' | 'adicionar_profissional' | 'avaliar_profissional' | 'detalhe_profissional' | 'mapa' | 'perfil'
   const [abaHome, setAbaHome] = useState('inicio');
   const [abaAnteriorProfissional, setAbaAnteriorProfissional] = useState('lista_profissionais');
+  const [retornoEdicaoProfissional, setRetornoEdicaoProfissional] = useState('lista_profissionais');
   const [editandoFilhosPeloPerfil, setEditandoFilhosPeloPerfil] = useState(false);
 
-  // Controla se a mãe atípica realizou o cadastro e habilita a tela "BEM-VINDO!"
+  const [atalhoRapidoAtivo, setAtalhoRapidoAtivo] = useState(null); // 'guias' | 'respiro' | null
+  const [indiceMensagemRespiro, setIndiceMensagemRespiro] = useState(0);
+
   const [cadastrouMaeAtipica, setCadastrouMaeAtipica] = useState(false);
   const [maesOnline, setMaesOnline] = useState(0);
+  const [listaMaesOnline, setListaMaesOnline] = useState([]);
+  const [perfisComunidade, setPerfisComunidade] = useState([]);
+  const [maeSelecionadaIndividual, setMaeSelecionadaIndividual] = useState(null);
+  const [mensagensIndividuais, setMensagensIndividuais] = useState([]);
 
   const [nome, setNome] = useState('');
   const [email, setEmail] = useState('');
   const [senha, setSenha] = useState('');
   const [mostrarSenha, setMostrarSenha] = useState(false);
   const [avisoNaoCadastrado, setAvisoNaoCadastrado] = useState('');
+  const [erroCadastro, setErroCadastro] = useState('');
   const [initializing, setInitializing] = useState(true);
   const [enviandoAuth, setEnviandoAuth] = useState(false);
   const [excluindoPerfil, setExcluindoPerfil] = useState(false);
   const [pedirConfirmacaoExclusao, setPedirConfirmacaoExclusao] = useState(false);
   const [confirmacaoExclusao, setConfirmacaoExclusao] = useState(null);
 
-  // Campos temporários para correção do cadastro da mãe
   const [nomeEdit, setNomeEdit] = useState('');
   const [emailEdit, setEmailEdit] = useState('');
   const [salvandoMae, setSalvandoMae] = useState(false);
 
-  // Estado para múltiplos filhos
   const [filhos, setFilhos] = useState([criarFilhoVazio()]);
 
-  // Estado para busca, filtros, avaliação, detalhes e profissionais salvos
   const [buscaProfissional, setBuscaProfissional] = useState('');
   const [filtroTagProfissional, setFiltroTagProfissional] = useState('');
   const [profissionais, setProfissionais] = useState([]);
+  const [profissionalEditandoId, setProfissionalEditandoId] = useState(null);
   const [profissionalEmAvaliacaoId, setProfissionalEmAvaliacaoId] = useState(null);
   const [coracoesAvaliacao, setCoracoesAvaliacao] = useState(5);
   const [destaquesAvaliacao, setDestaquesAvaliacao] = useState([
@@ -181,44 +318,172 @@ export default function App() {
   const [mostrarOpcoesEspecialidade, setMostrarOpcoesEspecialidade] = useState(false);
   const [cidadeProfissional, setCidadeProfissional] = useState('RECIFE-PE');
   const [sobreProfissional, setSobreProfissional] = useState('');
+  const [neurodivergenciasProfissional, setNeurodivergenciasProfissional] = useState([]);
+  const [outraNeuroProfissional, setOutraNeuroProfissional] = useState('');
   const [erroCadastroProfissional, setErroCadastroProfissional] = useState('');
   const [salvandoProfissional, setSalvandoProfissional] = useState(false);
 
-  // Estado do modo anônimo no perfil
   const [modoAnonimo, setModoAnonimo] = useState(false);
+
+  const [modalidadeApoioAtiva, setModalidadeApoioAtiva] = useState('individual');
+  const [conversaAnonimaAtiva, setConversaAnonimaAtiva] = useState(false);
+  const [textoMensagemApoio, setTextoMensagemApoio] = useState('');
+  const [mensagensGrupo, setMensagensGrupo] = useState([]);
+  const [mensagensPorModalidade, setMensagensPorModalidade] = useState({
+    individual: [],
+    grupo: [
+      {
+        id: 'init-grp',
+        autor: 'Roda Bemvi',
+        texto: MODALIDADES_APOIO.grupo.mensagemInicial,
+        deMim: false,
+      },
+    ],
+    anonima: [
+      {
+        id: 'init-ano',
+        autor: 'Acolhimento Anônimo',
+        texto: MODALIDADES_APOIO.anonima.mensagemInicial,
+        deMim: false,
+      },
+    ],
+  });
+
+  const uidLogado = auth.currentUser?.uid || '';
+
+  const atualizarPresencaOffline = async (uid) => {
+    if (!uid) return;
+    try {
+      await setDoc(
+        doc(db, 'maes_online', uid),
+        {
+          uid,
+          online: false,
+          atualizadoEm: new Date().toISOString(),
+        },
+        { merge: true }
+      );
+    } catch (err) {
+      console.log('Erro ao marcar presença offline:', err);
+    }
+  };
 
   const persistirDadosPerfil = async (
     listaFilhos = filhos,
     nomeMae = nome,
     anonimo = modoAnonimo,
     cadastroMae = cadastrouMaeAtipica,
-    listaProfissionais = profissionais,
     uidOverride = null
   ) => {
     try {
       const uid = uidOverride || auth.currentUser?.uid || 'convidado';
+      const filhosLimpos = (Array.isArray(listaFilhos) ? listaFilhos : [])
+        .filter((f) => (f.nome || '').trim().length > 0)
+        .map((f) => ({
+          id: f.id || `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          nome: (f.nome || '').trim(),
+          dataNascimento: (f.dataNascimento || '').trim(),
+          idade: (f.idade || '').trim(),
+          dificuldades: Array.isArray(f.dificuldades) ? f.dificuldades : [],
+          outraDificuldade: (f.outraDificuldade || '').trim(),
+        }));
+
       const payload = {
+        uid,
         nome: (nomeMae || '').trim(),
         filhos: listaFilhos,
-        profissionais: listaProfissionais,
+        filhosCompartilhados: filhosLimpos,
         modoAnonimo: Boolean(anonimo),
         cadastrouMaeAtipica: Boolean(cadastroMae),
         atualizadoEm: new Date().toISOString(),
       };
+
       await AsyncStorage.setItem(getChavePerfilUsuario(uid), JSON.stringify(payload));
+
+      if (uid && uid !== 'convidado') {
+        await setDoc(
+          doc(db, 'maes_perfis', uid),
+          {
+            uid,
+            nomeExibicao: Boolean(anonimo)
+              ? 'Anônima'
+              : (nomeMae || '').trim() || 'Mãe atípica',
+            nomeReal: (nomeMae || '').trim(),
+            modoAnonimo: Boolean(anonimo),
+            filhos: filhosLimpos,
+            atualizadoEm: new Date().toISOString(),
+          },
+          { merge: true }
+        );
+      }
     } catch (err) {
       console.log('Erro ao salvar dados do perfil:', err);
     }
   };
 
+  const alternarNeurodivergenciaProfissional = (item) => {
+    setNeurodivergenciasProfissional((prev) =>
+      prev.includes(item) ? prev.filter((tag) => tag !== item) : [...prev, item]
+    );
+    if (erroCadastroProfissional) setErroCadastroProfissional('');
+  };
+
   const limparFormularioProfissional = () => {
+    setProfissionalEditandoId(null);
     setNomeProfissional('');
     setEspecialidadeProfissional('');
     setOutraEspecialidadeProfissional('');
     setMostrarOpcoesEspecialidade(false);
     setCidadeProfissional('RECIFE-PE');
     setSobreProfissional('');
+    setNeurodivergenciasProfissional([]);
+    setOutraNeuroProfissional('');
     setErroCadastroProfissional('');
+  };
+
+  const abrirEdicaoProfissional = (prof, origemRetorno = 'lista_profissionais') => {
+    if (!prof) return;
+
+    const espAtual = (prof.especialidade || '').trim();
+    const espEncontrada = OPCOES_ESPECIALIDADE.find(
+      (item) => item.toLowerCase() === espAtual.toLowerCase() && item !== 'Outros'
+    );
+
+    const neurosAtuais = Array.isArray(prof.neurodivergencias)
+      ? prof.neurodivergencias
+      : Array.isArray(prof.tags)
+      ? prof.tags
+      : [];
+
+    const conhecidas = neurosAtuais.filter((tag) =>
+      OPCOES_DIFICULDADE.includes(tag.toUpperCase())
+    );
+    const extras = neurosAtuais.filter(
+      (tag) => !OPCOES_DIFICULDADE.includes(tag.toUpperCase())
+    );
+
+    setProfissionalEditandoId(prof.id);
+    setRetornoEdicaoProfissional(origemRetorno);
+    setNomeProfissional(prof.nome || '');
+
+    if (espEncontrada) {
+      setEspecialidadeProfissional(espEncontrada);
+      setOutraEspecialidadeProfissional('');
+    } else if (espAtual) {
+      setEspecialidadeProfissional('Outros');
+      setOutraEspecialidadeProfissional(espAtual);
+    } else {
+      setEspecialidadeProfissional('');
+      setOutraEspecialidadeProfissional('');
+    }
+
+    setMostrarOpcoesEspecialidade(false);
+    setCidadeProfissional(prof.cidade || 'RECIFE-PE');
+    setSobreProfissional((prof.sobre || '').slice(0, 200));
+    setNeurodivergenciasProfissional(conhecidas);
+    setOutraNeuroProfissional(extras.join(', '));
+    setErroCadastroProfissional('');
+    setAbaHome('adicionar_profissional');
   };
 
   const limparEstadoSessao = () => {
@@ -227,7 +492,18 @@ export default function App() {
     setSenha('');
     setMostrarSenha(false);
     setAvisoNaoCadastrado('');
+    setErroCadastro('');
+    setAtalhoRapidoAtivo(null);
+    setIndiceMensagemRespiro(0);
     setModoAnonimo(false);
+    setConversaAnonimaAtiva(false);
+    setModalidadeApoioAtiva('individual');
+    setTextoMensagemApoio('');
+    setMensagensGrupo([]);
+    setListaMaesOnline([]);
+    setPerfisComunidade([]);
+    setMaeSelecionadaIndividual(null);
+    setMensagensIndividuais([]);
     setCadastrouMaeAtipica(false);
     setMaesOnline(0);
     setEditandoFilhosPeloPerfil(false);
@@ -236,6 +512,7 @@ export default function App() {
     setBuscaProfissional('');
     setFiltroTagProfissional('');
     setProfissionais([]);
+    setProfissionalEditandoId(null);
     setProfissionalEmAvaliacaoId(null);
     setCoracoesAvaliacao(5);
     setDestaquesAvaliacao(['ACOLHEDORA', 'PACIENTE', 'HUMANIZADA']);
@@ -253,7 +530,6 @@ export default function App() {
       if (user) {
         let nomeCarregado = '';
         let filhosCarregados = null;
-        let profsCarregados = null;
         let anonimoCarregado = false;
 
         try {
@@ -269,14 +545,42 @@ export default function App() {
               setModoAnonimo(dados.modoAnonimo);
             }
             if (Array.isArray(dados.filhos) && dados.filhos.length > 0) {
-              filhosCarregados = dados.filhos;
-              setFilhos(dados.filhos);
-            }
-            if (Array.isArray(dados.profissionais)) {
-              profsCarregados = dados.profissionais;
-              setProfissionais(dados.profissionais);
+              filhosCarregados = dados.filhos.map((f) => ({
+                ...f,
+                erroDataNascimento: f.dataNascimento
+                  ? validarDataNascimentoBR(f.dataNascimento).erro
+                  : '',
+              }));
+              setFilhos(filhosCarregados);
             }
           }
+
+          const snapPerfil = await getDoc(doc(db, 'maes_perfis', user.uid));
+          if (snapPerfil.exists()) {
+            const remoto = snapPerfil.data();
+            if (!nomeCarregado && remoto.nomeReal) {
+              nomeCarregado = remoto.nomeReal;
+              setNome(remoto.nomeReal);
+            }
+            if (typeof remoto.modoAnonimo === 'boolean' && !salvo) {
+              anonimoCarregado = remoto.modoAnonimo;
+              setModoAnonimo(remoto.modoAnonimo);
+            }
+            if (
+              (!filhosCarregados || filhosCarregados.length === 0) &&
+              Array.isArray(remoto.filhos) &&
+              remoto.filhos.length > 0
+            ) {
+              filhosCarregados = remoto.filhos.map((f) => ({
+                ...f,
+                erroDataNascimento: f.dataNascimento
+                  ? validarDataNascimentoBR(f.dataNascimento).erro
+                  : '',
+              }));
+              setFilhos(filhosCarregados);
+            }
+          }
+
           if (user.email) setEmail(user.email);
           const nomeFinal =
             nomeCarregado ||
@@ -285,7 +589,6 @@ export default function App() {
           if (nomeFinal && !nomeCarregado) setNome(nomeFinal);
 
           setCadastrouMaeAtipica(true);
-          setMaesOnline(1);
           setAbaHome((prev) => (prev === 'inicio' ? 'bem_vindo_mae' : prev));
 
           await persistirDadosPerfil(
@@ -293,7 +596,6 @@ export default function App() {
             nomeFinal,
             anonimoCarregado,
             true,
-            profsCarregados || profissionais,
             user.uid
           );
         } catch (err) {
@@ -317,6 +619,314 @@ export default function App() {
     });
     return subscriber;
   }, [initializing]);
+
+  useEffect(() => {
+    if (!uidLogado) {
+      setProfissionais([]);
+      setPerfisComunidade([]);
+      return;
+    }
+
+    const qProfissionais = query(
+      collection(db, 'profissionais'),
+      orderBy('criadoEm', 'desc')
+    );
+
+    const unsubProfissionais = onSnapshot(
+      qProfissionais,
+      (snapshot) => {
+        const lista = snapshot.docs.map((item) => {
+          const data = item.data();
+          const neuros = Array.isArray(data.neurodivergencias)
+            ? data.neurodivergencias
+            : Array.isArray(data.tags)
+            ? data.tags
+            : [];
+          return {
+            id: item.id,
+            ...data,
+            tags: neuros,
+            neurodivergencias: neuros,
+            coracoes: typeof data.coracoes === 'number' ? data.coracoes : 5,
+            relatos:
+              Array.isArray(data.relatos) && data.relatos.length > 0
+                ? data.relatos
+                : ['ACOLHEDORA'],
+          };
+        });
+        setProfissionais(lista);
+        setProfissionalEmDetalhe((prev) => {
+          if (!prev) return null;
+          const atualizado = lista.find((p) => p.id === prev.id);
+          return atualizado || prev;
+        });
+      },
+      (err) => console.log('Erro ao ouvir profissionais no Firestore:', err)
+    );
+
+    const unsubPerfis = onSnapshot(
+      collection(db, 'maes_perfis'),
+      (snapshot) => {
+        const perfis = snapshot.docs.map((d) => ({
+          id: d.id,
+          ...d.data(),
+        }));
+        setPerfisComunidade(perfis);
+      },
+      (err) => console.log('Erro ao ouvir perfis da comunidade:', err)
+    );
+
+    return () => {
+      unsubProfissionais();
+      unsubPerfis();
+    };
+  }, [uidLogado]);
+
+  useEffect(() => {
+    if (!uidLogado) return;
+
+    const nomeMaeAtual = modoAnonimo
+      ? 'Anônima'
+      : (nome || auth.currentUser?.displayName || 'Mãe atípica').trim();
+
+    setDoc(
+      doc(db, 'maes_online', uidLogado),
+      {
+        uid: uidLogado,
+        nome: nomeMaeAtual,
+        online: true,
+        atualizadoEm: new Date().toISOString(),
+      },
+      { merge: true }
+    ).catch((err) => console.log('Erro ao atualizar presença no Firestore:', err));
+
+    const unsubOnline = onSnapshot(
+      collection(db, 'maes_online'),
+      (snapshot) => {
+        const ativas = snapshot.docs
+          .map((d) => ({ id: d.id, ...d.data() }))
+          .filter((item) => item.online !== false && item.uid);
+
+        setMaesOnline(Math.max(ativas.length, 1));
+
+        const outrasMaes = ativas
+          .filter((item) => item.uid !== uidLogado)
+          .map((item) => ({
+            uid: item.uid,
+            nome: (item.nome || 'Mãe atípica').trim(),
+          }));
+
+        setListaMaesOnline(outrasMaes);
+        setMaeSelecionadaIndividual((prev) => {
+          if (prev && outrasMaes.some((m) => m.uid === prev.uid)) {
+            const atualizada = outrasMaes.find((m) => m.uid === prev.uid);
+            return atualizada || prev;
+          }
+          return outrasMaes[0] || null;
+        });
+      },
+      (err) => console.log('Erro ao ouvir mães online no Firestore:', err)
+    );
+
+    const qMensagens = query(
+      collection(db, 'mensagens_grupo'),
+      orderBy('criadoEm', 'asc')
+    );
+
+    const unsubMensagens = onSnapshot(
+      qMensagens,
+      (snapshot) => {
+        const lista = snapshot.docs.map((item) => {
+          const data = item.data();
+          return {
+            id: item.id,
+            uid: data.uid || '',
+            autor: data.autor || 'Mãe atípica',
+            texto: data.texto || '',
+            deMim: data.uid === uidLogado,
+          };
+        });
+        setMensagensGrupo(lista);
+      },
+      (err) => console.log('Erro ao ouvir mensagens do grupo no Firestore:', err)
+    );
+
+    return () => {
+      unsubOnline();
+      unsubMensagens();
+    };
+  }, [uidLogado, nome, modoAnonimo]);
+
+  useEffect(() => {
+    const parceiraUid = maeSelecionadaIndividual?.uid;
+
+    if (
+      abaHome !== 'sala_apoio' ||
+      modalidadeApoioAtiva !== 'individual' ||
+      !uidLogado ||
+      !parceiraUid
+    ) {
+      setMensagensIndividuais([]);
+      return;
+    }
+
+    const chatId = obterChatIndividualId(uidLogado, parceiraUid);
+    const qIndividual = query(
+      collection(db, 'conversas_individuais', chatId, 'mensagens'),
+      orderBy('criadoEm', 'asc')
+    );
+
+    const unsubIndividual = onSnapshot(
+      qIndividual,
+      (snapshot) => {
+        const lista = snapshot.docs.map((item) => {
+          const data = item.data();
+          return {
+            id: item.id,
+            uid: data.uid || '',
+            autor: data.autor || 'Mãe atípica',
+            texto: data.texto || '',
+            deMim: data.uid === uidLogado,
+          };
+        });
+        setMensagensIndividuais(lista);
+      },
+      (err) => console.log('Erro ao ouvir conversa individual:', err)
+    );
+
+    return () => {
+      unsubIndividual();
+    };
+  }, [abaHome, modalidadeApoioAtiva, maeSelecionadaIndividual?.uid, uidLogado]);
+
+  const abrirModalidadeApoio = (tipo) => {
+    const config = MODALIDADES_APOIO[tipo] || MODALIDADES_APOIO.individual;
+    setAtalhoRapidoAtivo(null);
+    setModalidadeApoioAtiva(config.id);
+    setConversaAnonimaAtiva(config.anonimaPorPadrao ? true : modoAnonimo);
+    setTextoMensagemApoio('');
+    setAbaHome('sala_apoio');
+  };
+
+  const handleEnviarMensagemApoio = async () => {
+    const limpo = textoMensagemApoio.trim();
+    if (!limpo) return;
+
+    const nomeRemetente =
+      conversaAnonimaAtiva || modoAnonimo
+        ? 'Anônima'
+        : (nome || auth.currentUser?.displayName || 'Mãe atípica').trim();
+
+    if (modalidadeApoioAtiva === 'grupo') {
+      if (!auth.currentUser) {
+        Alert.alert('Atenção', 'Faça login para enviar mensagens no grupo de apoio.');
+        return;
+      }
+
+      try {
+        setTextoMensagemApoio('');
+        await addDoc(collection(db, 'mensagens_grupo'), {
+          uid: auth.currentUser.uid,
+          autor: nomeRemetente,
+          texto: limpo,
+          anonima: Boolean(conversaAnonimaAtiva || modoAnonimo),
+          criadoEm: serverTimestamp(),
+        });
+      } catch (err) {
+        console.log('Erro ao enviar mensagem no grupo:', err);
+        Alert.alert('Erro', 'Não foi possível enviar sua mensagem para o grupo.');
+      }
+      return;
+    }
+
+    if (modalidadeApoioAtiva === 'individual') {
+      if (!auth.currentUser) {
+        Alert.alert('Atenção', 'Faça login para enviar mensagens individuais.');
+        return;
+      }
+
+      if (!maeSelecionadaIndividual?.uid) {
+        Alert.alert(
+          'Escolha uma mãe online',
+          'Selecione uma mãe que esteja online para iniciar a conversa individual.'
+        );
+        return;
+      }
+
+      const chatId = obterChatIndividualId(
+        auth.currentUser.uid,
+        maeSelecionadaIndividual.uid
+      );
+
+      try {
+        setTextoMensagemApoio('');
+        await addDoc(collection(db, 'conversas_individuais', chatId, 'mensagens'), {
+          uid: auth.currentUser.uid,
+          destinatarioUid: maeSelecionadaIndividual.uid,
+          autor: nomeRemetente,
+          texto: limpo,
+          anonima: Boolean(conversaAnonimaAtiva || modoAnonimo),
+          criadoEm: serverTimestamp(),
+        });
+      } catch (err) {
+        console.log('Erro ao enviar mensagem individual:', err);
+        Alert.alert('Erro', 'Não foi possível enviar sua mensagem individual.');
+      }
+      return;
+    }
+
+    const novaMensagem = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      autor: nomeRemetente,
+      texto: limpo,
+      deMim: true,
+    };
+
+    setMensagensPorModalidade((prev) => ({
+      ...prev,
+      [modalidadeApoioAtiva]: [...(prev[modalidadeApoioAtiva] || []), novaMensagem],
+    }));
+    setTextoMensagemApoio('');
+  };
+
+  const handleExcluirMensagemApoio = async (mensagemId) => {
+    if (modalidadeApoioAtiva === 'grupo') {
+      try {
+        await deleteDoc(doc(db, 'mensagens_grupo', mensagemId));
+      } catch (err) {
+        console.log('Erro ao excluir mensagem do grupo:', err);
+        Alert.alert('Erro', 'Não foi possível excluir a mensagem.');
+      }
+      return;
+    }
+
+    if (
+      modalidadeApoioAtiva === 'individual' &&
+      auth.currentUser?.uid &&
+      maeSelecionadaIndividual?.uid
+    ) {
+      const chatId = obterChatIndividualId(
+        auth.currentUser.uid,
+        maeSelecionadaIndividual.uid
+      );
+      try {
+        await deleteDoc(
+          doc(db, 'conversas_individuais', chatId, 'mensagens', mensagemId)
+        );
+      } catch (err) {
+        console.log('Erro ao excluir mensagem individual:', err);
+        Alert.alert('Erro', 'Não foi possível excluir a mensagem.');
+      }
+      return;
+    }
+
+    setMensagensPorModalidade((prev) => ({
+      ...prev,
+      [modalidadeApoioAtiva]: (prev[modalidadeApoioAtiva] || []).filter(
+        (msg) => !(msg.id === mensagemId && msg.deMim)
+      ),
+    }));
+  };
 
   const abrirCorrecaoMae = () => {
     const nomeAtual =
@@ -373,13 +983,7 @@ export default function App() {
       setNome(nomeLimpo);
       setEmail(emailLimpo);
 
-      await persistirDadosPerfil(
-        filhos,
-        nomeLimpo,
-        modoAnonimo,
-        cadastrouMaeAtipica,
-        profissionais
-      );
+      await persistirDadosPerfil(filhos, nomeLimpo, modoAnonimo, cadastrouMaeAtipica);
 
       Alert.alert('Cadastro atualizado!', `Seus dados foram salvos com sucesso.${avisoEmail}`);
       setAbaHome('perfil');
@@ -409,11 +1013,14 @@ export default function App() {
         if (filho.id !== id) return filho;
 
         if (campo === 'dataNascimento') {
-          const idadeCalculada = calcularIdadeDeDataBR(valor);
+          const dataFormatada = formatarDataBR(valor);
+          const validacao = validarDataNascimentoBR(dataFormatada);
+
           return {
             ...filho,
-            dataNascimento: valor,
-            idade: idadeCalculada || filho.idade,
+            dataNascimento: dataFormatada,
+            erroDataNascimento: validacao.erro,
+            idade: validacao.valida ? validacao.idade : '',
           };
         }
 
@@ -448,39 +1055,44 @@ export default function App() {
 
   const handleAlternarAnonimo = async (valor) => {
     setModoAnonimo(valor);
-    await persistirDadosPerfil(filhos, nome, valor, cadastrouMaeAtipica, profissionais);
+    setConversaAnonimaAtiva(valor);
+    await persistirDadosPerfil(filhos, nome, valor, cadastrouMaeAtipica);
   };
 
   const handleAvaliarCoracoesProfissional = async (profId, nota) => {
     const notaLimitada = Math.max(1, Math.min(5, nota));
-    const listaAtualizada = profissionais.map((p) =>
-      p.id === profId ? { ...p, coracoes: notaLimitada } : p
-    );
-    setProfissionais(listaAtualizada);
-    setProfissionalEmDetalhe((prev) =>
-      prev && prev.id === profId ? { ...prev, coracoes: notaLimitada } : prev
-    );
-    await persistirDadosPerfil(
-      filhos,
-      nome,
-      modoAnonimo,
-      cadastrouMaeAtipica,
-      listaAtualizada
-    );
+    if (!auth.currentUser) {
+      Alert.alert('Atenção', 'Faça login para avaliar profissionais.');
+      return;
+    }
+
+    try {
+      await updateDoc(doc(db, 'profissionais', profId), {
+        coracoes: notaLimitada,
+        atualizadoEm: new Date().toISOString(),
+      });
+    } catch (err) {
+      console.log('Erro ao atualizar corações no Firestore:', err);
+      Alert.alert('Erro', 'Não foi possível salvar a avaliação.');
+    }
   };
 
   const handleExcluirProfissionalSalvo = async (prof) => {
     if (!prof) return;
-    const listaAtualizada = profissionais.filter((p) => p.id !== prof.id);
-    setProfissionais(listaAtualizada);
-    setProfissionalEmDetalhe((prev) => (prev && prev.id === prof.id ? null : prev));
-    await persistirDadosPerfil(
-      filhos,
-      nome,
-      modoAnonimo,
-      cadastrouMaeAtipica,
-      listaAtualizada
-    );
+    if (!auth.currentUser || (prof.uid && prof.uid !== auth.currentUser.uid)) {
+      Alert.alert('Aviso', 'Apenas a mãe que indicou este profissional pode excluí-lo.');
+      return;
+    }
+
+    try {
+      await deleteDoc(doc(db, 'profissionais', prof.id));
+      if (profissionalEditandoId === prof.id) {
+        limparFormularioProfissional();
+      }
+    } catch (err) {
+      console.log('Erro ao excluir profissional no Firestore:', err);
+      Alert.alert('Erro', 'Não foi possível excluir a indicação.');
+    }
   };
 
   const abrirDetalheProfissional = (prof, origem = 'lista_profissionais') => {
@@ -489,8 +1101,15 @@ export default function App() {
       Array.isArray(prof.relatos) && prof.relatos.length > 0
         ? prof.relatos
         : ['ACOLHEDORA'];
+    const neurosIniciais = Array.isArray(prof.neurodivergencias)
+      ? prof.neurodivergencias
+      : Array.isArray(prof.tags)
+      ? prof.tags
+      : [];
     setProfissionalEmDetalhe({
       ...prof,
+      tags: neurosIniciais,
+      neurodivergencias: neurosIniciais,
       coracoes: typeof prof.coracoes === 'number' ? prof.coracoes : 5,
       relatos: relatosIniciais,
     });
@@ -525,49 +1144,40 @@ export default function App() {
   };
 
   const handleSalvarDetalheProfissional = async () => {
-    if (!profissionalEmDetalhe) return;
+    if (!profissionalEmDetalhe || !auth.currentUser) return;
 
-    const tagsSelecionadas = filhos.flatMap((f) => f.dificuldades || []);
-    const tagsUnicas = Array.from(
-      new Set([
-        ...(Array.isArray(profissionalEmDetalhe.tags)
-          ? profissionalEmDetalhe.tags
-          : []),
-        ...tagsSelecionadas.filter((t) => FILTROS_PROFISSIONAIS.includes(t)),
-      ])
-    );
+    const neurosSalvas = Array.isArray(profissionalEmDetalhe.neurodivergencias)
+      ? profissionalEmDetalhe.neurodivergencias
+      : Array.isArray(profissionalEmDetalhe.tags)
+      ? profissionalEmDetalhe.tags
+      : [];
 
-    const itemParaSalvar = {
-      ...profissionalEmDetalhe,
-      tags: tagsUnicas.length > 0 ? tagsUnicas : ['TEA'],
-      coracoes:
-        typeof profissionalEmDetalhe.coracoes === 'number'
-          ? profissionalEmDetalhe.coracoes
-          : 5,
-      relatos:
-        Array.isArray(profissionalEmDetalhe.relatos) &&
-        profissionalEmDetalhe.relatos.length > 0
-          ? profissionalEmDetalhe.relatos
-          : ['ACOLHEDORA'],
-    };
+    const relatosFinais =
+      Array.isArray(profissionalEmDetalhe.relatos) &&
+      profissionalEmDetalhe.relatos.length > 0
+        ? profissionalEmDetalhe.relatos
+        : ['ACOLHEDORA'];
 
-    const jaExiste = profissionais.some((p) => p.id === itemParaSalvar.id);
-    const listaAtualizada = jaExiste
-      ? profissionais.map((p) => (p.id === itemParaSalvar.id ? itemParaSalvar : p))
-      : [itemParaSalvar, ...profissionais];
+    const notaFinal =
+      typeof profissionalEmDetalhe.coracoes === 'number'
+        ? profissionalEmDetalhe.coracoes
+        : 5;
 
-    setProfissionais(listaAtualizada);
-    setProfissionalEmDetalhe(itemParaSalvar);
-    await persistirDadosPerfil(
-      filhos,
-      nome,
-      modoAnonimo,
-      cadastrouMaeAtipica,
-      listaAtualizada
-    );
+    try {
+      await updateDoc(doc(db, 'profissionais', profissionalEmDetalhe.id), {
+        tags: neurosSalvas,
+        neurodivergencias: neurosSalvas,
+        coracoes: notaFinal,
+        relatos: relatosFinais,
+        atualizadoEm: new Date().toISOString(),
+      });
 
-    Alert.alert('Profissional salvo!', 'A indicação foi salva na sua lista.');
-    setAbaHome('lista_profissionais');
+      Alert.alert('Profissional salvo!', 'A indicação foi atualizada para todas as mães.');
+      setAbaHome('lista_profissionais');
+    } catch (err) {
+      console.log('Erro ao salvar detalhes no Firestore:', err);
+      Alert.alert('Erro', 'Não foi possível salvar os detalhes da indicação.');
+    }
   };
 
   const handleCompartilharProfissional = async (prof) => {
@@ -576,13 +1186,20 @@ export default function App() {
       Array.isArray(prof.relatos) && prof.relatos.length > 0
         ? `\nRelatos: ${prof.relatos.join(', ')}`
         : '';
+    const neurosLista = Array.isArray(prof.neurodivergencias)
+      ? prof.neurodivergencias
+      : Array.isArray(prof.tags)
+      ? prof.tags
+      : [];
+    const neurosTexto =
+      neurosLista.length > 0 ? `\nNeurodivergências: ${neurosLista.join(', ')}` : '';
     const coracoesTexto = '♥'.repeat(
       typeof prof.coracoes === 'number' ? prof.coracoes : 5
     );
 
     const mensagem = `Indicação Bemvi:\n${(prof.nome || '').toUpperCase()}\nEspecialidade: ${(
       prof.especialidade || ''
-    ).toUpperCase()}\nCidade: ${(prof.cidade || '').toUpperCase()}\nAvaliação: ${coracoesTexto}${relatosTexto}\nSobre: ${
+    ).toUpperCase()}\nCidade: ${(prof.cidade || '').toUpperCase()}${neurosTexto}\nAvaliação: ${coracoesTexto}${relatosTexto}\nSobre: ${
       prof.sobre || ''
     }`;
 
@@ -604,7 +1221,7 @@ export default function App() {
       profissionais.find((p) => p.id === profissionalEmAvaliacaoId) ||
       profissionalEmDetalhe;
 
-    if (!alvo) {
+    if (!alvo || !auth.currentUser) {
       setAbaHome('lista_profissionais');
       return;
     }
@@ -614,43 +1231,44 @@ export default function App() {
       destaquesAvaliacao.length > 0 ? destaquesAvaliacao : ['ACOLHEDORA'];
     const notaFinal = Math.max(1, Math.min(5, coracoesAvaliacao));
 
-    const profissionalAtualizado = {
-      ...alvo,
-      coracoes: notaFinal,
-      relatos: destaquesFinais,
-      relatoMae: relatoLimpo,
-      sobre: relatoLimpo || alvo.sobre,
-    };
+    try {
+      await updateDoc(doc(db, 'profissionais', alvo.id), {
+        coracoes: notaFinal,
+        relatos: destaquesFinais,
+        relatoMae: relatoLimpo,
+        sobre: alvo.sobre || relatoLimpo,
+        atualizadoEm: new Date().toISOString(),
+      });
 
-    const listaAtualizada = profissionais.some((p) => p.id === profissionalAtualizado.id)
-      ? profissionais.map((p) =>
-          p.id === profissionalAtualizado.id ? profissionalAtualizado : p
-        )
-      : [profissionalAtualizado, ...profissionais];
+      setProfissionalEmDetalhe({
+        ...alvo,
+        coracoes: notaFinal,
+        relatos: destaquesFinais,
+        relatoMae: relatoLimpo,
+        sobre: alvo.sobre || relatoLimpo,
+      });
+      setAbaAnteriorProfissional('lista_profissionais');
 
-    setProfissionais(listaAtualizada);
-    setProfissionalEmDetalhe(profissionalAtualizado);
-    setAbaAnteriorProfissional('lista_profissionais');
-
-    await persistirDadosPerfil(
-      filhos,
-      nome,
-      modoAnonimo,
-      cadastrouMaeAtipica,
-      listaAtualizada
-    );
-
-    Alert.alert(
-      'Indicação concluída!',
-      `Avaliação de ${notaFinal} ${
-        notaFinal === 1 ? 'coração' : 'corações'
-      } salva para outras mães verem.`
-    );
-    setAbaHome('detalhe_profissional');
+      Alert.alert(
+        'Indicação concluída!',
+        `Avaliação de ${notaFinal} ${
+          notaFinal === 1 ? 'coração' : 'corações'
+        } salva para outras mães verem.`
+      );
+      setAbaHome('detalhe_profissional');
+    } catch (err) {
+      console.log('Erro ao concluir indicação no Firestore:', err);
+      Alert.alert('Erro', 'Não foi possível concluir a indicação.');
+    }
   };
 
   const handleProximoProfissional = async () => {
     if (salvandoProfissional) return;
+
+    if (!auth.currentUser) {
+      setErroCadastroProfissional('Faça login para cadastrar ou editar indicações.');
+      return;
+    }
 
     const nomeLimpo = nomeProfissional.trim();
     const especialidadeLimpa =
@@ -659,6 +1277,18 @@ export default function App() {
         : especialidadeProfissional.trim();
     const cidadeLimpa = cidadeProfissional.trim();
     const sobreLimpo = sobreProfissional.trim();
+    const outraNeuroLimpa = outraNeuroProfissional.trim().toUpperCase();
+    const neurosEspecialista = Array.from(
+      new Set([
+        ...neurodivergenciasProfissional,
+        ...(outraNeuroLimpa
+          ? outraNeuroLimpa
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : []),
+      ])
+    );
 
     if (!nomeLimpo) {
       setErroCadastroProfissional('Informe o nome do profissional.');
@@ -679,6 +1309,13 @@ export default function App() {
       return;
     }
 
+    if (neurosEspecialista.length === 0) {
+      setErroCadastroProfissional(
+        'Selecione ou informe pelo menos uma neurodivergência/especialidade atendida.'
+      );
+      return;
+    }
+
     if (!sobreLimpo) {
       setErroCadastroProfissional('Preencha o campo sobre o profissional.');
       return;
@@ -688,47 +1325,82 @@ export default function App() {
     setErroCadastroProfissional('');
 
     try {
-      const tagsSelecionadas = filhos.flatMap((f) => f.dificuldades || []);
-      const tagsUnicas = Array.from(
-        new Set(
-          tagsSelecionadas.filter((t) => FILTROS_PROFISSIONAIS.includes(t))
-        )
-      );
+      const editandoExistente = Boolean(profissionalEditandoId);
+      const profissionalAnterior = editandoExistente
+        ? profissionais.find((p) => p.id === profissionalEditandoId)
+        : null;
 
-      const novoProfissional = {
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        nome: nomeLimpo,
-        especialidade: especialidadeLimpa,
-        cidade: cidadeLimpa.toUpperCase(),
-        sobre: sobreLimpo,
-        coracoes: 5,
-        tags: tagsUnicas.length > 0 ? tagsUnicas : ['TEA'],
-        relatos: ['ACOLHEDORA', 'PACIENTE', 'HUMANIZADA'],
-        indicadoPor: modoAnonimo ? 'Mãe atípica (Anônima)' : nome.trim() || 'Mãe atípica',
-        criadoEm: new Date().toISOString(),
-      };
+      if (editandoExistente && profissionalAnterior) {
+        await updateDoc(doc(db, 'profissionais', profissionalEditandoId), {
+          nome: nomeLimpo,
+          especialidade: especialidadeLimpa,
+          cidade: cidadeLimpa.toUpperCase(),
+          tags: neurosEspecialista,
+          neurodivergencias: neurosEspecialista,
+          sobre: sobreLimpo,
+          criadoEm: profissionalAnterior.criadoEm || new Date().toISOString(),
+          atualizadoEm: new Date().toISOString(),
+        });
 
-      const listaAtualizada = [novoProfissional, ...profissionais];
-      setProfissionais(listaAtualizada);
-      setProfissionalEmAvaliacaoId(novoProfissional.id);
-      setProfissionalEmDetalhe(novoProfissional);
-      setCoracoesAvaliacao(5);
-      setDestaquesAvaliacao(['ACOLHEDORA', 'PACIENTE', 'HUMANIZADA']);
-      setRelatoAvaliacao('');
+        setProfissionalEmDetalhe({
+          ...profissionalAnterior,
+          nome: nomeLimpo,
+          especialidade: especialidadeLimpa,
+          cidade: cidadeLimpa.toUpperCase(),
+          tags: neurosEspecialista,
+          neurodivergencias: neurosEspecialista,
+          sobre: sobreLimpo,
+        });
 
-      await persistirDadosPerfil(
-        filhos,
-        nome,
-        modoAnonimo,
-        cadastrouMaeAtipica,
-        listaAtualizada
-      );
+        limparFormularioProfissional();
+        Alert.alert(
+          'Informações corrigidas!',
+          'Os dados do profissional foram atualizados para todas as mães.'
+        );
+        setAbaHome(retornoEdicaoProfissional || 'lista_profissionais');
+      } else {
+        const agoraIso = new Date().toISOString();
+        const novoDoc = await addDoc(collection(db, 'profissionais'), {
+          uid: auth.currentUser.uid,
+          nome: nomeLimpo,
+          especialidade: especialidadeLimpa,
+          cidade: cidadeLimpa.toUpperCase(),
+          tags: neurosEspecialista,
+          neurodivergencias: neurosEspecialista,
+          sobre: sobreLimpo,
+          coracoes: 5,
+          relatos: ['ACOLHEDORA', 'PACIENTE', 'HUMANIZADA'],
+          indicadoPor: modoAnonimo
+            ? 'Mãe atípica (Anônima)'
+            : nome.trim() || auth.currentUser.displayName || 'Mãe atípica',
+          criadoEm: agoraIso,
+          atualizadoEm: agoraIso,
+        });
 
-      limparFormularioProfissional();
-      setAbaHome('avaliar_profissional');
+        const registroCriado = {
+          id: novoDoc.id,
+          uid: auth.currentUser.uid,
+          nome: nomeLimpo,
+          especialidade: especialidadeLimpa,
+          cidade: cidadeLimpa.toUpperCase(),
+          tags: neurosEspecialista,
+          neurodivergencias: neurosEspecialista,
+          sobre: sobreLimpo,
+          coracoes: 5,
+          relatos: ['ACOLHEDORA', 'PACIENTE', 'HUMANIZADA'],
+        };
+
+        setProfissionalEmDetalhe(registroCriado);
+        limparFormularioProfissional();
+        setProfissionalEmAvaliacaoId(novoDoc.id);
+        setCoracoesAvaliacao(5);
+        setDestaquesAvaliacao(['ACOLHEDORA', 'PACIENTE', 'HUMANIZADA']);
+        setRelatoAvaliacao('');
+        setAbaHome('avaliar_profissional');
+      }
     } catch (err) {
-      console.log('Erro ao preparar avaliação do profissional:', err);
-      setErroCadastroProfissional('Não foi possível avançar para a avaliação.');
+      console.log('Erro ao salvar/atualizar profissional no Firestore:', err);
+      setErroCadastroProfissional('Não foi possível salvar os dados do profissional.');
     } finally {
       setSalvandoProfissional(false);
     }
@@ -754,7 +1426,6 @@ export default function App() {
         (cred.user.email ? cred.user.email.split('@')[0] : '') ||
         nome;
       let filhosPerfil = filhos;
-      let profsPerfil = profissionais;
       let anonimoPerfil = modoAnonimo;
 
       try {
@@ -773,9 +1444,18 @@ export default function App() {
             filhosPerfil = dados.filhos;
             setFilhos(dados.filhos);
           }
-          if (Array.isArray(dados.profissionais)) {
-            profsPerfil = dados.profissionais;
-            setProfissionais(dados.profissionais);
+        }
+
+        const snapPerfil = await getDoc(doc(db, 'maes_perfis', cred.user.uid));
+        if (snapPerfil.exists()) {
+          const remoto = snapPerfil.data();
+          if (remoto.nomeReal && !nomePerfil) {
+            nomePerfil = remoto.nomeReal;
+            setNome(remoto.nomeReal);
+          }
+          if (Array.isArray(remoto.filhos) && remoto.filhos.length > 0) {
+            filhosPerfil = remoto.filhos;
+            setFilhos(remoto.filhos);
           }
         }
       } catch (err) {
@@ -783,13 +1463,11 @@ export default function App() {
       }
 
       setCadastrouMaeAtipica(true);
-      setMaesOnline(1);
       await persistirDadosPerfil(
         filhosPerfil,
         nomePerfil,
         anonimoPerfil,
         true,
-        profsPerfil,
         cred.user.uid
       );
 
@@ -807,17 +1485,18 @@ export default function App() {
   const handleRegister = async () => {
     if (enviandoAuth) return;
 
+    setErroCadastro('');
     const nomeLimpo = nome.trim();
     const emailLimpo = email.trim();
     const senhaLimpa = senha.trim();
 
     if (!nomeLimpo || !emailLimpo || !senhaLimpa) {
-      Alert.alert('Atenção', 'Por favor, preencha nome, e-mail e senha para se cadastrar.');
+      setErroCadastro('Por favor, preencha nome, e-mail e senha para se cadastrar.');
       return;
     }
 
     if (senhaLimpa.length < 6) {
-      Alert.alert('Atenção', 'A senha deve ter no mínimo 6 caracteres.');
+      setErroCadastro('A senha deve ter no mínimo 6 caracteres.');
       return;
     }
 
@@ -833,18 +1512,16 @@ export default function App() {
 
       const filhosIniciais = [criarFilhoVazio()];
       setCadastrouMaeAtipica(true);
-      setMaesOnline(1);
       setFilhos(filhosIniciais);
-      setProfissionais([]);
       setEditandoFilhosPeloPerfil(false);
       setAvisoNaoCadastrado('');
+      setErroCadastro('');
 
       await persistirDadosPerfil(
         filhosIniciais,
         nomeLimpo,
         modoAnonimo,
         true,
-        [],
         userCredential.user.uid
       );
 
@@ -857,23 +1534,11 @@ export default function App() {
       console.log('Erro ao criar conta:', error.code, error.message);
 
       if (error.code === 'auth/email-already-in-use') {
-        Alert.alert(
-          'E-mail já cadastrado',
-          'Este e-mail já possui uma conta. Deseja fazer login com ele?',
-          [
-            { text: 'Cancelar', style: 'cancel' },
-            {
-              text: 'Ir para Login',
-              onPress: () => {
-                setMostrarSenha(false);
-                setAvisoNaoCadastrado('');
-                setTelaAtual('login');
-              },
-            },
-          ]
+        setErroCadastro(
+          'Este e-mail e credenciais já estão cadastrados. Faça login com a sua conta.'
         );
       } else {
-        Alert.alert('Erro ao criar conta', mensagemErroAuth(error.code));
+        setErroCadastro(mensagemErroAuth(error.code));
       }
     } finally {
       setEnviandoAuth(false);
@@ -881,6 +1546,28 @@ export default function App() {
   };
 
   const handleSalvarFilhos = async () => {
+    const filhosComDataInvalida = filhos.filter((f) => {
+      const temConteudo =
+        (f.nome || '').trim().length > 0 || (f.dataNascimento || '').trim().length > 0;
+      if (!temConteudo || !(f.dataNascimento || '').trim()) return false;
+      return !validarDataNascimentoBR(f.dataNascimento).valida;
+    });
+
+    if (filhosComDataInvalida.length > 0) {
+      setFilhos((prev) =>
+        prev.map((f) => {
+          if (!(f.dataNascimento || '').trim()) return f;
+          const res = validarDataNascimentoBR(f.dataNascimento);
+          return { ...f, erroDataNascimento: res.erro };
+        })
+      );
+      Alert.alert(
+        'Data inválida',
+        'Corrija a data de nascimento: ela não pode ser maior que a data atual.'
+      );
+      return;
+    }
+
     const filhosValidos = filhos.filter((f) => f.nome.trim().length > 0);
 
     if (filhosValidos.length === 0) {
@@ -891,23 +1578,21 @@ export default function App() {
       return;
     }
 
-    const dadosFormatados = filhosValidos.map((f) => ({
-      id: f.id || `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-      nome: f.nome.trim(),
-      dataNascimento: f.dataNascimento.trim(),
-      idade: f.idade.trim() || calcularIdadeDeDataBR(f.dataNascimento),
-      dificuldades: f.dificuldades,
-      outraDificuldade: f.outraDificuldade.trim(),
-    }));
+    const dadosFormatados = filhosValidos.map((f) => {
+      const validacao = validarDataNascimentoBR(f.dataNascimento);
+      return {
+        id: f.id || `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        nome: f.nome.trim(),
+        dataNascimento: f.dataNascimento.trim(),
+        erroDataNascimento: '',
+        idade: f.idade.trim() || validacao.idade,
+        dificuldades: f.dificuldades,
+        outraDificuldade: f.outraDificuldade.trim(),
+      };
+    });
 
     setFilhos(dadosFormatados);
-    await persistirDadosPerfil(
-      dadosFormatados,
-      nome,
-      modoAnonimo,
-      cadastrouMaeAtipica,
-      profissionais
-    );
+    await persistirDadosPerfil(dadosFormatados, nome, modoAnonimo, cadastrouMaeAtipica);
 
     Alert.alert('Tudo certo!', `${dadosFormatados.length} filho(a)(s) registrado(s) com sucesso.`);
     concluirCadastroFilhos(
@@ -924,6 +1609,10 @@ export default function App() {
 
     setEnviandoAuth(true);
     try {
+      const uidAtual = auth.currentUser?.uid;
+      if (uidAtual) {
+        await atualizarPresencaOffline(uidAtual);
+      }
       await signOut(auth);
       limparEstadoSessao();
     } catch (error) {
@@ -947,6 +1636,15 @@ export default function App() {
     let contaAuthRemovida = false;
     let exigiuReautenticacao = false;
     let erroAuthDetalhe = '';
+
+    try {
+      if (currentUser?.uid) {
+        await deleteDoc(doc(db, 'maes_online', currentUser.uid));
+        await deleteDoc(doc(db, 'maes_perfis', currentUser.uid));
+      }
+    } catch (presencaErr) {
+      console.log('Aviso ao remover presença/perfil remoto:', presencaErr);
+    }
 
     try {
       await AsyncStorage.removeItem(chavePrincipal);
@@ -1006,7 +1704,102 @@ export default function App() {
     setExcluindoPerfil(false);
   };
 
-  // TELA DE CONFIRMAÇÃO DE EXCLUSÃO DE PERFIL
+  const renderAcessoRapido = () => (
+    <View style={styles.acessoRapidoBox}>
+      <Text style={styles.acessoRapidoTitulo}>ACESSO RÁPIDO</Text>
+      <View style={styles.acessoRapidoGrid}>
+        <TouchableOpacity
+          style={[
+            styles.quadradoAcessoRapido,
+            atalhoRapidoAtivo === 'guias' && styles.quadradoAcessoRapidoAtivo,
+          ]}
+          onPress={() =>
+            setAtalhoRapidoAtivo((prev) => (prev === 'guias' ? null : 'guias'))
+          }
+          activeOpacity={0.85}
+        >
+          <Ionicons name="book-outline" size={26} color="#111" />
+          <Text style={styles.textoAcessoRapido}>GUIAS</Text>
+        </TouchableOpacity>
+
+        <TouchableOpacity
+          style={[
+            styles.quadradoAcessoRapido,
+            atalhoRapidoAtivo === 'respiro' && styles.quadradoAcessoRapidoAtivo,
+          ]}
+          onPress={() => {
+            setIndiceMensagemRespiro((prev) => (prev + 1) % MENSAGENS_RESPIRO.length);
+            setAtalhoRapidoAtivo('respiro');
+          }}
+          activeOpacity={0.85}
+        >
+          <Ionicons name="leaf-outline" size={26} color="#111" />
+          <Text style={styles.textoAcessoRapido}>RESPIRO</Text>
+        </TouchableOpacity>
+
+        <TouchableOpacity
+          style={styles.quadradoAcessoRapido}
+          onPress={() => {
+            setAtalhoRapidoAtivo(null);
+            setAbaHome('mapa');
+          }}
+          activeOpacity={0.85}
+        >
+          <Ionicons name="location-outline" size={26} color="#111" />
+          <Text style={styles.textoAcessoRapido}>LOCAIS</Text>
+        </TouchableOpacity>
+      </View>
+
+      {atalhoRapidoAtivo === 'guias' && (
+        <View style={styles.painelAtalhoRapido}>
+          <View style={styles.cabecalhoPainelAtalho}>
+            <Text style={styles.tituloPainelAtalho}>DIREITOS E GUIAS RÁPIDOS</Text>
+            <TouchableOpacity onPress={() => setAtalhoRapidoAtivo(null)}>
+              <Ionicons name="close" size={20} color="#111" />
+            </TouchableOpacity>
+          </View>
+          {TOPICOS_GUIAS.map((item) => (
+            <View key={item.id} style={styles.itemGuiaRapido}>
+              <Text style={styles.tituloItemGuia}>{item.titulo}</Text>
+              <Text style={styles.textoItemGuia}>{item.resumo}</Text>
+            </View>
+          ))}
+        </View>
+      )}
+
+      {atalhoRapidoAtivo === 'respiro' && (
+        <View style={styles.painelAtalhoRapido}>
+          <View style={styles.cabecalhoPainelAtalho}>
+            <Text style={styles.tituloPainelAtalho}>PAUSA E CALMA RÁPIDA</Text>
+            <TouchableOpacity onPress={() => setAtalhoRapidoAtivo(null)}>
+              <Ionicons name="close" size={20} color="#111" />
+            </TouchableOpacity>
+          </View>
+          <Text style={styles.textoMensagemRespiro}>
+            {MENSAGENS_RESPIRO[indiceMensagemRespiro]}
+          </Text>
+          <TouchableOpacity
+            style={styles.btnProximaMensagemRespiro}
+            onPress={() =>
+              setIndiceMensagemRespiro((prev) => (prev + 1) % MENSAGENS_RESPIRO.length)
+            }
+          >
+            <Text style={styles.textoBtnRespiro}>OUTRA MENSAGEM DE APOIO</Text>
+          </TouchableOpacity>
+        </View>
+      )}
+    </View>
+  );
+
+  if (initializing) {
+    return (
+      <SafeAreaView style={styles.containerWelcome}>
+        <ActivityIndicator size="large" color="#3E5C5B" />
+        <StatusBar style="auto" />
+      </SafeAreaView>
+    );
+  }
+
   if (telaAtual === 'perfil_excluido' && confirmacaoExclusao) {
     const tudoExcluido =
       confirmacaoExclusao.localRemovido && confirmacaoExclusao.contaAuthRemovida;
@@ -1065,7 +1858,6 @@ export default function App() {
     );
   }
 
-  // TELA 1: APRESENTACAO
   if (telaAtual === 'welcome') {
     return (
       <View style={styles.containerWelcome}>
@@ -1096,7 +1888,6 @@ export default function App() {
     );
   }
 
-  // TELA 2: LOGIN COM FIREBASE
   if (telaAtual === 'login') {
     return (
       <KeyboardAvoidingView
@@ -1157,6 +1948,7 @@ export default function App() {
                 onPress={() => {
                   setMostrarSenha(false);
                   setAvisoNaoCadastrado('');
+                  setErroCadastro('');
                   setTelaAtual('cadastro');
                 }}
               >
@@ -1184,6 +1976,7 @@ export default function App() {
             onPress={() => {
               setMostrarSenha(false);
               setAvisoNaoCadastrado('');
+              setErroCadastro('');
               setTelaAtual('cadastro');
             }}
           >
@@ -1206,7 +1999,6 @@ export default function App() {
     );
   }
 
-  // TELA 2.1: CADASTRO MÃE ATÍPICA
   if (telaAtual === 'cadastro') {
     return (
       <KeyboardAvoidingView
@@ -1227,7 +2019,10 @@ export default function App() {
                 placeholder="Digite seu nome completo"
                 placeholderTextColor="#888"
                 value={nome}
-                onChangeText={setNome}
+                onChangeText={(texto) => {
+                  setNome(texto);
+                  if (erroCadastro) setErroCadastro('');
+                }}
               />
             </View>
 
@@ -1238,7 +2033,10 @@ export default function App() {
                 placeholder="Digite o seu e-mail"
                 placeholderTextColor="#888"
                 value={email}
-                onChangeText={setEmail}
+                onChangeText={(texto) => {
+                  setEmail(texto);
+                  if (erroCadastro) setErroCadastro('');
+                }}
                 keyboardType="email-address"
                 autoCapitalize="none"
               />
@@ -1252,7 +2050,10 @@ export default function App() {
                   placeholder="Mínimo 6 caracteres"
                   placeholderTextColor="#888"
                   value={senha}
-                  onChangeText={setSenha}
+                  onChangeText={(texto) => {
+                    setSenha(texto);
+                    if (erroCadastro) setErroCadastro('');
+                  }}
                   secureTextEntry={!mostrarSenha}
                 />
                 <TouchableOpacity
@@ -1267,6 +2068,24 @@ export default function App() {
                 </TouchableOpacity>
               </View>
             </View>
+
+            {erroCadastro ? (
+              <View style={styles.caixaAvisoNaoCadastrado}>
+                <Text style={styles.textoAvisoNaoCadastrado}>{erroCadastro}</Text>
+                <TouchableOpacity
+                  onPress={() => {
+                    setMostrarSenha(false);
+                    setErroCadastro('');
+                    setAvisoNaoCadastrado('');
+                    setTelaAtual('login');
+                  }}
+                >
+                  <Text style={styles.linkCriarContaAviso}>
+                    Ir para login com este e-mail →
+                  </Text>
+                </TouchableOpacity>
+              </View>
+            ) : null}
 
             <TouchableOpacity
               style={[styles.btnLogin, enviandoAuth && styles.btnDesabilitado]}
@@ -1285,6 +2104,7 @@ export default function App() {
               onPress={() => {
                 setMostrarSenha(false);
                 setAvisoNaoCadastrado('');
+                setErroCadastro('');
                 setTelaAtual('login');
               }}
             >
@@ -1298,7 +2118,6 @@ export default function App() {
     );
   }
 
-  // TELA 2.1B: CORRIGIR CADASTRO DA MÃE ATÍPICA (APENAS DADOS DA MÃE)
   if (telaAtual === 'editar_mae') {
     return (
       <SafeAreaView style={styles.containerFilhos}>
@@ -1369,7 +2188,6 @@ export default function App() {
     );
   }
 
-  // TELA 2.2: CADASTRO / EDIÇÃO DOS FILHOS
   if (telaAtual === 'cadastro_filhos') {
     return (
       <SafeAreaView style={styles.containerFilhos}>
@@ -1417,16 +2235,22 @@ export default function App() {
                     <View style={styles.colunaData}>
                       <Text style={styles.inputLabel}>Data de nascimento</Text>
                       <TextInput
-                        style={styles.input}
+                        style={[
+                          styles.input,
+                          filho.erroDataNascimento ? styles.inputErroBorda : null,
+                        ]}
                         placeholder="DD/MM/AAAA"
                         placeholderTextColor="#888"
                         value={filho.dataNascimento}
                         onChangeText={(texto) =>
                           atualizarCampoFilho(filho.id, 'dataNascimento', texto)
                         }
-                        keyboardType="numeric"
+                        keyboardType="number-pad"
                         maxLength={10}
                       />
+                      {filho.erroDataNascimento ? (
+                        <Text style={styles.textoErroCampo}>{filho.erroDataNascimento}</Text>
+                      ) : null}
                     </View>
 
                     <View style={styles.colunaIdade}>
@@ -1509,7 +2333,6 @@ export default function App() {
     );
   }
 
-  // TELA 3: HOME / BEM-VINDO! / PERFIL / PROFISSIONAIS / PROFISSIONAIS SALVOS / ADICIONAR PROFISSIONAIS / AVALIAR PROFISSIONAL / DETALHE PROFISSIONAL
   const nomeExibicao = (
     nome ||
     auth.currentUser?.displayName ||
@@ -1546,6 +2369,7 @@ export default function App() {
   const mostrarContadorMaesOnline = maeEstaOnline && maesOnline > 0;
   const mostrarTelaBemVindoMae =
     mostrarContadorMaesOnline && (abaHome === 'bem_vindo_mae' || abaHome === 'inicio');
+  const naSecaoApoio = abaHome === 'apoio' || abaHome === 'sala_apoio';
   const naSecaoProfissional =
     abaHome === 'lista_profissionais' ||
     abaHome === 'profissionais' ||
@@ -1553,11 +2377,24 @@ export default function App() {
     abaHome === 'avaliar_profissional' ||
     abaHome === 'detalhe_profissional';
 
+  const modalidadeAtual =
+    MODALIDADES_APOIO[modalidadeApoioAtiva] || MODALIDADES_APOIO.individual;
+  const mensagensAtuais =
+    modalidadeApoioAtiva === 'grupo'
+      ? mensagensGrupo
+      : modalidadeApoioAtiva === 'individual'
+      ? mensagensIndividuais
+      : mensagensPorModalidade[modalidadeApoioAtiva] || [];
+
   const termoBuscaNormalizado = buscaProfissional.trim().toUpperCase();
   const profissionaisFiltrados = profissionais.filter((prof) => {
+    const neurosProf = Array.isArray(prof.neurodivergencias)
+      ? prof.neurodivergencias
+      : Array.isArray(prof.tags)
+      ? prof.tags
+      : [];
     const matchesTag =
-      !filtroTagProfissional ||
-      (Array.isArray(prof.tags) && prof.tags.includes(filtroTagProfissional));
+      !filtroTagProfissional || neurosProf.includes(filtroTagProfissional);
 
     if (!matchesTag) return false;
     if (!termoBuscaNormalizado) return true;
@@ -1567,7 +2404,7 @@ export default function App() {
       prof.especialidade,
       prof.cidade,
       prof.sobre,
-      ...(Array.isArray(prof.tags) ? prof.tags : []),
+      ...neurosProf,
       ...(Array.isArray(prof.relatos) ? prof.relatos : []),
     ]
       .join(' ')
@@ -1583,6 +2420,7 @@ export default function App() {
       nome: 'DRA ANA PAULA',
       especialidade: 'PSICÓLOGA',
       cidade: 'RECIFE-PE',
+      neurodivergencias: ['TEA'],
       sobre: 'Atendimento acolhedor com experiência em TEA e Desenvolvimento Infantil',
       coracoes: 5,
       relatos: ['ACOLHEDORA'],
@@ -1595,10 +2433,17 @@ export default function App() {
       nome: 'DRA ANA PAULA',
       especialidade: 'PSICOLOGA',
       cidade: 'RECIFE-PE',
+      neurodivergencias: ['TEA'],
       sobre: 'Atendimento acolhedor com experiência em TEA e Desenvolvimento Infantil',
       coracoes: 5,
       relatos: ['ACOLHEDORA', 'PACIENTE', 'HUMANIZADA'],
     };
+
+  const neurodivergenciasDetalhe = Array.isArray(detalheAtual.neurodivergencias)
+    ? detalheAtual.neurodivergencias
+    : Array.isArray(detalheAtual.tags)
+    ? detalheAtual.tags
+    : [];
 
   const relatosSelecionadosDetalhe = Array.isArray(detalheAtual.relatos)
     ? detalheAtual.relatos
@@ -1614,16 +2459,31 @@ export default function App() {
   const destaqueRelatoCabecalho =
     relatosSelecionadosDetalhe[0] || 'ACOLHEDORA';
 
+  const editandoProfissionalAtivo = Boolean(profissionalEditandoId);
+
+  const podeVoltarNoHeader =
+    abaHome === 'sala_apoio' ||
+    abaHome === 'detalhe_profissional' ||
+    abaHome === 'avaliar_profissional' ||
+    abaHome === 'adicionar_profissional';
+
   return (
     <SafeAreaView style={styles.containerHome}>
-      {/* Cabeçalho */}
       <View style={styles.headerHome}>
         <TouchableOpacity
           onPress={() => {
-            if (abaHome === 'detalhe_profissional') {
+            if (abaHome === 'sala_apoio') {
+              setAbaHome('apoio');
+            } else if (abaHome === 'detalhe_profissional') {
               setAbaHome(abaAnteriorProfissional || 'lista_profissionais');
             } else if (abaHome === 'avaliar_profissional') {
               setAbaHome('adicionar_profissional');
+            } else if (abaHome === 'adicionar_profissional') {
+              const destino = editandoProfissionalAtivo
+                ? retornoEdicaoProfissional || 'lista_profissionais'
+                : 'lista_profissionais';
+              limparFormularioProfissional();
+              setAbaHome(destino);
             } else {
               Alert.alert(
                 'Menu Bemvi',
@@ -1635,11 +2495,7 @@ export default function App() {
           }}
         >
           <Ionicons
-            name={
-              abaHome === 'detalhe_profissional' || abaHome === 'avaliar_profissional'
-                ? 'arrow-back'
-                : 'menu-outline'
-            }
+            name={podeVoltarNoHeader ? 'arrow-back' : 'menu-outline'}
             size={28}
             color="#111"
           />
@@ -1669,8 +2525,248 @@ export default function App() {
         </View>
       </View>
 
-      {abaHome === 'avaliar_profissional' ? (
-        // TELA AVALIAR PROFISSIONAL (1 A 5 CORAÇÕES VERMELHOS)
+      {abaHome === 'apoio' ? (
+        <ScrollView
+          style={styles.scrollApoio}
+          contentContainerStyle={styles.contentApoio}
+          showsVerticalScrollIndicator={false}
+        >
+          <View style={styles.topoListaProfissionais}>
+            <TouchableOpacity
+              onPress={() =>
+                setAbaHome(cadastrouMaeAtipica ? 'bem_vindo_mae' : 'inicio')
+              }
+              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+              accessibilityLabel="Voltar para a tela inicial"
+            >
+              <Ionicons name="arrow-back" size={26} color="#111" />
+            </TouchableOpacity>
+            <Text style={styles.tituloListaProfissionais}>APOIO</Text>
+          </View>
+
+          <Text style={styles.perguntaApoio}>Como você quer receber apoio agora?</Text>
+          <Text style={styles.subtituloApoio}>
+            Escolha a opção que faz mais sentido para você.
+          </Text>
+
+          <TouchableOpacity
+            style={[styles.cartaoApoio, styles.cartaoApoioAzul]}
+            onPress={() => abrirModalidadeApoio('individual')}
+            activeOpacity={0.85}
+          >
+            <View style={styles.iconeQuadradoApoio}>
+              <Ionicons name="chatbubble-outline" size={32} color="#111" />
+            </View>
+            <View style={styles.textosCartaoApoio}>
+              <Text style={styles.tituloCartaoApoio}>CONVERSA INDIVIDUAL</Text>
+              <Text style={styles.descricaoCartaoApoio}>
+                Converse com uma mãe acolhedora.
+              </Text>
+            </View>
+            <Ionicons name="chevron-forward" size={22} color="#111" />
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={[styles.cartaoApoio, styles.cartaoApoioVerde]}
+            onPress={() => abrirModalidadeApoio('grupo')}
+            activeOpacity={0.85}
+          >
+            <View style={styles.iconeQuadradoApoio}>
+              <Ionicons name="people-outline" size={32} color="#111" />
+            </View>
+            <View style={styles.textosCartaoApoio}>
+              <Text style={styles.tituloCartaoApoio}>GRUPO DE APOIO</Text>
+              <Text style={styles.descricaoCartaoApoio}>
+                Participe de uma roda com outras mães.
+              </Text>
+            </View>
+            <Ionicons name="chevron-forward" size={22} color="#111" />
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={[styles.cartaoApoio, styles.cartaoApoioDourado]}
+            onPress={() => abrirModalidadeApoio('anonima')}
+            activeOpacity={0.85}
+          >
+            <View style={styles.iconeQuadradoApoio}>
+              <Ionicons name="close-circle-outline" size={32} color="#111" />
+            </View>
+            <View style={styles.textosCartaoApoio}>
+              <Text style={styles.tituloCartaoApoio}>CONVERSA ANÔNIMA</Text>
+              <Text style={styles.descricaoCartaoApoio}>
+                Converse sem mostrar o seu nome.
+              </Text>
+            </View>
+            <Ionicons name="chevron-forward" size={22} color="#111" />
+          </TouchableOpacity>
+
+          <Text style={styles.rodapeApoio}>
+            {'Você não precisa passar por isso sozinha.\nEstamos aqui para ouvir.'}
+          </Text>
+        </ScrollView>
+      ) : abaHome === 'sala_apoio' ? (
+        <KeyboardAvoidingView
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+          style={styles.salaApoioContainer}
+        >
+          <View style={styles.salaApoioHeader}>
+            <View
+              style={[
+                styles.badgeModalidadeSala,
+                { backgroundColor: modalidadeAtual.cor },
+              ]}
+            >
+              <Ionicons name={modalidadeAtual.icone} size={22} color="#111" />
+            </View>
+            <View style={styles.salaApoioInfo}>
+              <Text style={styles.salaApoioTitulo}>{modalidadeAtual.titulo}</Text>
+              <Text style={styles.salaApoioSubtitulo}>
+                {modalidadeApoioAtiva === 'grupo'
+                  ? `${maesOnline} ${maesOnline === 1 ? 'mãe online' : 'mães online'}`
+                  : modalidadeApoioAtiva === 'individual'
+                  ? maeSelecionadaIndividual
+                    ? `${maeSelecionadaIndividual.nome} • Online`
+                    : `${listaMaesOnline.length} mães online disponíveis`
+                  : modalidadeAtual.parceira}
+              </Text>
+            </View>
+          </View>
+
+          {modalidadeApoioAtiva === 'individual' && (
+            <View style={styles.seletorMaesBox}>
+              <Text style={styles.seletorMaesTitulo}>
+                Escolha uma mãe online para conversar:
+              </Text>
+              {listaMaesOnline.length === 0 ? (
+                <Text style={styles.seletorMaesVazio}>
+                  Nenhuma outra mãe online no momento. Peça para outra mãe entrar no app.
+                </Text>
+              ) : (
+                <ScrollView
+                  horizontal
+                  showsHorizontalScrollIndicator={false}
+                  contentContainerStyle={styles.listaMaesChips}
+                >
+                  {listaMaesOnline.map((mae) => {
+                    const selecionada = maeSelecionadaIndividual?.uid === mae.uid;
+                    return (
+                      <TouchableOpacity
+                        key={mae.uid}
+                        style={[
+                          styles.chipMaeOnline,
+                          selecionada && styles.chipMaeOnlineAtiva,
+                        ]}
+                        onPress={() => setMaeSelecionadaIndividual(mae)}
+                      >
+                        <View style={styles.pontoOnlineVerde} />
+                        <Text
+                          style={[
+                            styles.textoChipMaeOnline,
+                            selecionada && styles.textoChipMaeOnlineAtiva,
+                          ]}
+                        >
+                          {mae.nome}
+                        </Text>
+                      </TouchableOpacity>
+                    );
+                  })}
+                </ScrollView>
+              )}
+            </View>
+          )}
+
+          <View style={styles.barraAnonimatoSala}>
+            <Text style={styles.textoAnonimatoSala}>
+              {conversaAnonimaAtiva || modoAnonimo
+                ? 'Enviando mensagens como: Anônima'
+                : `Enviando mensagens como: ${nomeExibicao}`}
+            </Text>
+            <Switch
+              value={conversaAnonimaAtiva || modoAnonimo}
+              onValueChange={handleAlternarAnonimo}
+              trackColor={{ false: '#D1D5DB', true: '#111' }}
+              thumbColor={conversaAnonimaAtiva || modoAnonimo ? '#FFF' : '#111'}
+            />
+          </View>
+
+          <ScrollView
+            style={styles.listaMensagensSala}
+            contentContainerStyle={styles.contentMensagensSala}
+            showsVerticalScrollIndicator={false}
+          >
+            {modalidadeApoioAtiva === 'grupo' && mensagensAtuais.length === 0 ? (
+              <View style={styles.bolhaMensagemOutra}>
+                <Text style={styles.autorMensagem}>Roda Bemvi</Text>
+                <Text style={styles.textoMensagem}>
+                  {MODALIDADES_APOIO.grupo.mensagemInicial}
+                </Text>
+              </View>
+            ) : null}
+
+            {modalidadeApoioAtiva === 'individual' && mensagensAtuais.length === 0 ? (
+              <View style={styles.bolhaMensagemOutra}>
+                <Text style={styles.autorMensagem}>
+                  {maeSelecionadaIndividual
+                    ? maeSelecionadaIndividual.nome
+                    : 'Conversa individual'}
+                </Text>
+                <Text style={styles.textoMensagem}>
+                  {maeSelecionadaIndividual
+                    ? `Inicie uma conversa individual com ${maeSelecionadaIndividual.nome}.`
+                    : 'Selecione uma mãe online acima para começar.'}
+                </Text>
+              </View>
+            ) : null}
+
+            {mensagensAtuais.map((msg) => (
+              <View
+                key={msg.id}
+                style={[
+                  styles.bolhaMensagem,
+                  msg.deMim ? styles.bolhaMensagemMinha : styles.bolhaMensagemOutra,
+                ]}
+              >
+                <View style={styles.cabecalhoMensagemRow}>
+                  <Text style={styles.autorMensagem}>{msg.autor}</Text>
+                  {msg.deMim && (
+                    <TouchableOpacity
+                      onPress={() => handleExcluirMensagemApoio(msg.id)}
+                      hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                      accessibilityLabel="Excluir mensagem"
+                    >
+                      <Ionicons name="trash-outline" size={15} color="#B91C1C" />
+                    </TouchableOpacity>
+                  )}
+                </View>
+                <Text style={styles.textoMensagem}>{msg.texto}</Text>
+              </View>
+            ))}
+          </ScrollView>
+
+          <View style={styles.linhaEnvioMensagem}>
+            <TextInput
+              style={styles.inputMensagemSala}
+              placeholder={
+                modalidadeApoioAtiva === 'individual' && !maeSelecionadaIndividual
+                  ? 'Escolha uma mãe online acima...'
+                  : 'Escreva o que você sente...'
+              }
+              placeholderTextColor="#555"
+              value={textoMensagemApoio}
+              onChangeText={setTextoMensagemApoio}
+            />
+            <TouchableOpacity
+              style={[
+                styles.btnEnviarMensagemSala,
+                { backgroundColor: modalidadeAtual.cor },
+              ]}
+              onPress={handleEnviarMensagemApoio}
+            >
+              <Ionicons name="send" size={20} color="#111" />
+            </TouchableOpacity>
+          </View>
+        </KeyboardAvoidingView>
+      ) : abaHome === 'avaliar_profissional' ? (
         <KeyboardAvoidingView
           behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
           style={{ flex: 1 }}
@@ -1703,6 +2799,22 @@ export default function App() {
                   {(profissionalAvaliadoAtual.especialidade || '').toUpperCase()} ·{' '}
                   {(profissionalAvaliadoAtual.cidade || '').toUpperCase()}
                 </Text>
+                {(Array.isArray(profissionalAvaliadoAtual.neurodivergencias)
+                  ? profissionalAvaliadoAtual.neurodivergencias
+                  : Array.isArray(profissionalAvaliadoAtual.tags)
+                  ? profissionalAvaliadoAtual.tags
+                  : []
+                ).length > 0 && (
+                  <Text style={styles.textoResumoAvaliacao}>
+                    {(
+                      Array.isArray(profissionalAvaliadoAtual.neurodivergencias)
+                        ? profissionalAvaliadoAtual.neurodivergencias
+                        : profissionalAvaliadoAtual.tags
+                    )
+                      .join(', ')
+                      .toUpperCase()}
+                  </Text>
+                )}
                 <Text style={styles.textoResumoAvaliacao}>
                   {(
                     (Array.isArray(profissionalAvaliadoAtual.relatos) &&
@@ -1792,7 +2904,6 @@ export default function App() {
           </ScrollView>
         </KeyboardAvoidingView>
       ) : abaHome === 'detalhe_profissional' ? (
-        // TELA DETALHE PROFISSIONAL
         <ScrollView
           style={styles.scrollProfissionais}
           contentContainerStyle={styles.contentDetalheProfissional}
@@ -1814,6 +2925,11 @@ export default function App() {
               <Text style={styles.textoBalaoDetalhe}>
                 {(detalheAtual.cidade || '').toUpperCase()}
               </Text>
+              {neurodivergenciasDetalhe.length > 0 && (
+                <Text style={styles.textoBalaoDetalhe}>
+                  {neurodivergenciasDetalhe.join(', ').toUpperCase()}
+                </Text>
+              )}
               <Text style={styles.textoBalaoDetalhe}>
                 {destaqueRelatoCabecalho.toUpperCase()}
               </Text>
@@ -1844,7 +2960,22 @@ export default function App() {
           </View>
 
           <View style={styles.blocoSobreDetalhe}>
-            <Text style={styles.tituloSobreDetalhe}>Sobre</Text>
+            <View style={styles.relatosHeaderRow}>
+              <Text style={styles.tituloSobreDetalhe}>Sobre</Text>
+              {(!detalheAtual.uid || detalheAtual.uid === uidLogado) && (
+                <TouchableOpacity
+                  onPress={() =>
+                    abrirEdicaoProfissional(
+                      detalheAtual,
+                      abaAnteriorProfissional || 'lista_profissionais'
+                    )
+                  }
+                  hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+                >
+                  <Text style={styles.linkAdicionarRelato}>Corrigir dados</Text>
+                </TouchableOpacity>
+              )}
+            </View>
             <Text style={styles.textoSobreDetalhe}>
               {detalheAtual.sobre ||
                 'Atendimento acolhedor com experiência em TEA e Desenvolvimento Infantil'}
@@ -1918,7 +3049,6 @@ export default function App() {
           </View>
         </ScrollView>
       ) : abaHome === 'lista_profissionais' ? (
-        // TELA PROFISSIONAIS (EXIBE APENAS PROFISSIONAIS SALVOS COM BUSCA, FILTROS E AÇÕES)
         <ScrollView
           style={styles.scrollProfissionais}
           contentContainerStyle={styles.contentListaProfissionais}
@@ -1982,18 +3112,24 @@ export default function App() {
             <View style={styles.cartaoVazioProfissional}>
               <Text style={styles.textoVazioProfissional}>
                 {profissionais.length === 0
-                  ? 'Nenhum profissional salvo ainda. Toque em ADICIONAR INDICAÇÕES para cadastrar e salvar.'
-                  : 'Nenhum profissional salvo encontrado com esse filtro ou busca.'}
+                  ? 'Nenhuma indicação cadastrada ainda. Toque em ADICIONAR INDICAÇÕES para compartilhar com a comunidade.'
+                  : 'Nenhum profissional encontrado com esse filtro ou busca.'}
               </Text>
             </View>
           ) : (
             profissionaisFiltrados.map((prof) => {
               const notaCoracoes =
                 typeof prof.coracoes === 'number' ? prof.coracoes : 5;
+              const neurosProf = Array.isArray(prof.neurodivergencias)
+                ? prof.neurodivergencias
+                : Array.isArray(prof.tags)
+                ? prof.tags
+                : [];
               const destaqueCard =
                 (Array.isArray(prof.relatos) && prof.relatos[0]) ||
                 prof.sobre ||
                 '';
+              const podeGerenciar = !prof.uid || prof.uid === uidLogado;
 
               return (
                 <View key={prof.id} style={styles.blocoProfissionalCatalogo}>
@@ -2013,6 +3149,11 @@ export default function App() {
                       <Text style={styles.textoBalaoProfissional}>
                         {(prof.cidade || '').toUpperCase()}
                       </Text>
+                      {neurosProf.length > 0 && (
+                        <Text style={styles.textoBalaoProfissional}>
+                          {neurosProf.join(', ').toUpperCase()}
+                        </Text>
+                      )}
                       <Text style={styles.textoBalaoProfissional}>
                         {destaqueCard.toUpperCase()}
                       </Text>
@@ -2052,13 +3193,27 @@ export default function App() {
                     </TouchableOpacity>
                   </View>
 
-                  <TouchableOpacity
-                    style={styles.btnExcluirProfissionalSalvo}
-                    onPress={() => handleExcluirProfissionalSalvo(prof)}
-                    activeOpacity={0.8}
-                  >
-                    <Text style={styles.btnExcluirProfissionalSalvoTexto}>EXCLUIR</Text>
-                  </TouchableOpacity>
+                  {podeGerenciar && (
+                    <View style={styles.acoesCardProfissionalRow}>
+                      <TouchableOpacity
+                        style={styles.btnEditarProfissionalSalvo}
+                        onPress={() =>
+                          abrirEdicaoProfissional(prof, 'lista_profissionais')
+                        }
+                        activeOpacity={0.8}
+                      >
+                        <Text style={styles.btnEditarProfissionalSalvoTexto}>EDITAR</Text>
+                      </TouchableOpacity>
+
+                      <TouchableOpacity
+                        style={styles.btnExcluirProfissionalSalvo}
+                        onPress={() => handleExcluirProfissionalSalvo(prof)}
+                        activeOpacity={0.8}
+                      >
+                        <Text style={styles.btnExcluirProfissionalSalvoTexto}>EXCLUIR</Text>
+                      </TouchableOpacity>
+                    </View>
+                  )}
                 </View>
               );
             })
@@ -2078,6 +3233,7 @@ export default function App() {
             style={styles.btnAdicionarIndicacoesLista}
             onPress={() => {
               limparFormularioProfissional();
+              setRetornoEdicaoProfissional('lista_profissionais');
               setAbaHome('adicionar_profissional');
             }}
             activeOpacity={0.85}
@@ -2088,7 +3244,6 @@ export default function App() {
           </TouchableOpacity>
         </ScrollView>
       ) : abaHome === 'adicionar_profissional' ? (
-        // TELA ADICIONAR PROFISSIONAIS
         <KeyboardAvoidingView
           behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
           style={{ flex: 1 }}
@@ -2101,15 +3256,20 @@ export default function App() {
             <View style={styles.headerVoltarProfissional}>
               <TouchableOpacity
                 onPress={() => {
-                  setErroCadastroProfissional('');
-                  setAbaHome('lista_profissionais');
+                  const destino = editandoProfissionalAtivo
+                    ? retornoEdicaoProfissional || 'lista_profissionais'
+                    : 'lista_profissionais';
+                  limparFormularioProfissional();
+                  setAbaHome(destino);
                 }}
                 hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
               >
                 <Ionicons name="arrow-back" size={26} color="#111" />
               </TouchableOpacity>
               <Text style={styles.tituloAdicionarProfissionais}>
-                ADICIONAR PROFISSIONAIS
+                {editandoProfissionalAtivo
+                  ? 'CORRIGIR PROFISSIONAL'
+                  : 'ADICIONAR PROFISSIONAIS'}
               </Text>
             </View>
 
@@ -2236,6 +3396,44 @@ export default function App() {
               </View>
             </View>
 
+            <View style={styles.tiposContainer}>
+              <Text style={styles.labelProfissional}>
+                NEURODIVERGÊNCIAS / ESPECIALIDADES ATENDIDAS
+              </Text>
+              <View style={styles.chipsWrapper}>
+                {OPCOES_DIFICULDADE.map((opcao) => {
+                  const selecionado = neurodivergenciasProfissional.includes(opcao);
+                  return (
+                    <TouchableOpacity
+                      key={opcao}
+                      style={[styles.chip, selecionado && styles.chipAtivo]}
+                      onPress={() => alternarNeurodivergenciaProfissional(opcao)}
+                    >
+                      <Text style={[styles.chipTexto, selecionado && styles.chipTextoAtivo]}>
+                        {opcao}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+            </View>
+
+            <View style={styles.campoProfissionalBox}>
+              <Text style={styles.labelProfissional}>
+                OUTRA NEURODIVERGÊNCIA / ÁREA (OPCIONAL)
+              </Text>
+              <TextInput
+                style={styles.inputProfissionalCinza}
+                placeholder="Ex.: Altas habilidades, dispraxia, linguagem..."
+                placeholderTextColor="#555"
+                value={outraNeuroProfissional}
+                onChangeText={(texto) => {
+                  setOutraNeuroProfissional(texto);
+                  if (erroCadastroProfissional) setErroCadastroProfissional('');
+                }}
+              />
+            </View>
+
             {erroCadastroProfissional ? (
               <Text style={styles.erroProfissionalTexto}>{erroCadastroProfissional}</Text>
             ) : null}
@@ -2249,13 +3447,16 @@ export default function App() {
               disabled={salvandoProfissional}
             >
               <Text style={styles.btnProximoProfissionalTexto}>
-                {salvandoProfissional ? 'SALVANDO...' : 'PRÓXIMO'}
+                {salvandoProfissional
+                  ? 'SALVANDO...'
+                  : editandoProfissionalAtivo
+                  ? 'SALVAR CORREÇÕES'
+                  : 'PRÓXIMO'}
               </Text>
             </TouchableOpacity>
           </ScrollView>
         </KeyboardAvoidingView>
       ) : abaHome === 'profissionais' ? (
-        // TELA PROFISSIONAIS SALVOS
         <ScrollView
           style={styles.scrollProfissionais}
           contentContainerStyle={styles.contentProfissionaisSalvos}
@@ -2276,13 +3477,19 @@ export default function App() {
           {profissionais.length === 0 ? (
             <View style={styles.cartaoVazioProfissional}>
               <Text style={styles.textoVazioProfissional}>
-                Nenhum profissional salvo ainda. Toque abaixo para adicionar.
+                Nenhuma indicação cadastrada ainda. Toque abaixo para adicionar.
               </Text>
             </View>
           ) : (
             profissionais.map((prof) => {
               const notaCoracoes =
                 typeof prof.coracoes === 'number' ? prof.coracoes : 5;
+              const neurosProf = Array.isArray(prof.neurodivergencias)
+                ? prof.neurodivergencias
+                : Array.isArray(prof.tags)
+                ? prof.tags
+                : [];
+              const podeGerenciar = !prof.uid || prof.uid === uidLogado;
 
               return (
                 <View key={prof.id} style={styles.blocoProfissionalSalvoItem}>
@@ -2302,6 +3509,11 @@ export default function App() {
                       <Text style={styles.textoBalaoProfissional}>
                         {(prof.cidade || '').toUpperCase()}
                       </Text>
+                      {neurosProf.length > 0 && (
+                        <Text style={styles.textoBalaoProfissional}>
+                          {`ESPECIALIDADE: ${neurosProf.join(', ').toUpperCase()}`}
+                        </Text>
+                      )}
                       <Text style={styles.textoBalaoProfissional}>
                         {(prof.sobre || '').toUpperCase()}
                       </Text>
@@ -2339,13 +3551,25 @@ export default function App() {
                     </TouchableOpacity>
                   </View>
 
-                  <TouchableOpacity
-                    style={styles.btnExcluirProfissionalSalvo}
-                    onPress={() => handleExcluirProfissionalSalvo(prof)}
-                    activeOpacity={0.8}
-                  >
-                    <Text style={styles.btnExcluirProfissionalSalvoTexto}>EXCLUIR</Text>
-                  </TouchableOpacity>
+                  {podeGerenciar && (
+                    <View style={styles.acoesCardProfissionalRow}>
+                      <TouchableOpacity
+                        style={styles.btnEditarProfissionalSalvo}
+                        onPress={() => abrirEdicaoProfissional(prof, 'profissionais')}
+                        activeOpacity={0.8}
+                      >
+                        <Text style={styles.btnEditarProfissionalSalvoTexto}>EDITAR</Text>
+                      </TouchableOpacity>
+
+                      <TouchableOpacity
+                        style={styles.btnExcluirProfissionalSalvo}
+                        onPress={() => handleExcluirProfissionalSalvo(prof)}
+                        activeOpacity={0.8}
+                      >
+                        <Text style={styles.btnExcluirProfissionalSalvoTexto}>EXCLUIR</Text>
+                      </TouchableOpacity>
+                    </View>
+                  )}
                 </View>
               );
             })
@@ -2355,6 +3579,7 @@ export default function App() {
             style={styles.btnAdicionarMaisProfissional}
             onPress={() => {
               limparFormularioProfissional();
+              setRetornoEdicaoProfissional('profissionais');
               setAbaHome('adicionar_profissional');
             }}
           >
@@ -2412,7 +3637,6 @@ export default function App() {
             </TouchableOpacity>
           </View>
 
-          {/* Filhos salvos consultados no Perfil */}
           <View style={styles.blocoFilhosPerfil}>
             <Text style={styles.blocoFilhosTitulo}>FILHOS CADASTRADOS</Text>
             {filhosCadastrados.length === 0 ? (
@@ -2445,6 +3669,41 @@ export default function App() {
               })
             )}
           </View>
+
+          {perfisComunidade.filter((p) => p.uid !== uidLogado).length > 0 && (
+            <View style={styles.blocoFilhosPerfil}>
+              <Text style={styles.blocoFilhosTitulo}>
+                COMUNIDADE DE MÃES ({perfisComunidade.filter((p) => p.uid !== uidLogado).length})
+              </Text>
+              {perfisComunidade
+                .filter((p) => p.uid !== uidLogado)
+                .map((perfilMae) => {
+                  const filhosDaMae = Array.isArray(perfilMae.filhos)
+                    ? perfilMae.filhos
+                    : [];
+                  const resumoFilhosMae = filhosDaMae
+                    .map((fm) => {
+                      const tagsMae = [...(fm.dificuldades || [])];
+                      if (fm.outraDificuldade) tagsMae.push(fm.outraDificuldade);
+                      return `${fm.nome}${
+                        tagsMae.length > 0 ? ` (${tagsMae.join(', ')})` : ''
+                      }`;
+                    })
+                    .join(' • ');
+
+                  return (
+                    <View key={perfilMae.id} style={styles.cartaoFilhoPerfil}>
+                      <Text style={styles.cartaoFilhoNome}>
+                        {perfilMae.nomeExibicao || 'Mãe atípica'}
+                      </Text>
+                      {resumoFilhosMae ? (
+                        <Text style={styles.cartaoFilhoTags}>{resumoFilhosMae}</Text>
+                      ) : null}
+                    </View>
+                  );
+                })}
+            </View>
+          )}
 
           <View style={styles.listaPerfilContainer}>
             <TouchableOpacity
@@ -2571,8 +3830,9 @@ export default function App() {
             )}
           </View>
         </ScrollView>
+      ) : abaHome === 'mapa' ? (
+        <View style={styles.telaMapaEmBranco} />
       ) : mostrarTelaBemVindoMae ? (
-        // TELA "BEM-VINDO!" (EXIBE CONTAGEM QUANDO HÁ MÃES ONLINE)
         <ScrollView
           style={styles.scrollBemVindo}
           contentContainerStyle={styles.contentBemVindo}
@@ -2609,26 +3869,9 @@ export default function App() {
             <Text style={styles.btnAcaoTexto}>MAPA INCLUSIVO</Text>
           </TouchableOpacity>
 
-          <View style={styles.acessoRapidoBox}>
-            <Text style={styles.acessoRapidoTitulo}>ACESSO RÁPIDO</Text>
-            <View style={styles.acessoRapidoGrid}>
-              <TouchableOpacity
-                style={styles.quadradoAcessoRapido}
-                onPress={() => Alert.alert('Favoritos', 'Atalho de favoritos.')}
-              />
-              <TouchableOpacity
-                style={styles.quadradoAcessoRapido}
-                onPress={() => Alert.alert('Agenda', 'Atalho da agenda.')}
-              />
-              <TouchableOpacity
-                style={styles.quadradoAcessoRapido}
-                onPress={() => Alert.alert('Guias', 'Atalho de guias.')}
-              />
-            </View>
-          </View>
+          {renderAcessoRapido()}
         </ScrollView>
       ) : (
-        // TELA "HOME"
         <ScrollView
           style={styles.scrollHome}
           contentContainerStyle={styles.contentHome}
@@ -2659,27 +3902,10 @@ export default function App() {
             <Text style={styles.btnAcaoTexto}>MAPA INCLUSIVO</Text>
           </TouchableOpacity>
 
-          <View style={styles.acessoRapidoBox}>
-            <Text style={styles.acessoRapidoTitulo}>ACESSO RÁPIDO</Text>
-            <View style={styles.acessoRapidoGrid}>
-              <TouchableOpacity
-                style={styles.quadradoAcessoRapido}
-                onPress={() => Alert.alert('Favoritos', 'Atalho de favoritos.')}
-              />
-              <TouchableOpacity
-                style={styles.quadradoAcessoRapido}
-                onPress={() => Alert.alert('Agenda', 'Atalho da agenda.')}
-              />
-              <TouchableOpacity
-                style={styles.quadradoAcessoRapido}
-                onPress={() => Alert.alert('Guias', 'Atalho de guias.')}
-              />
-            </View>
-          </View>
+          {renderAcessoRapido()}
         </ScrollView>
       )}
 
-      {/* Barra de Ícones Fixa no Fim da Tela */}
       <View style={styles.tabBar}>
         <TouchableOpacity
           style={styles.tabItem}
@@ -2710,9 +3936,9 @@ export default function App() {
           <Ionicons
             name="heart"
             size={24}
-            color={abaHome === 'apoio' ? '#16A34A' : '#111'}
+            color={naSecaoApoio ? '#16A34A' : '#111'}
           />
-          <Text style={[styles.tabText, abaHome === 'apoio' && styles.tabTextAtivo]}>
+          <Text style={[styles.tabText, naSecaoApoio && styles.tabTextAtivo]}>
             Apoio
           </Text>
         </TouchableOpacity>
@@ -2766,6 +3992,11 @@ export default function App() {
 }
 
 const styles = StyleSheet.create({
+  telaMapaEmBranco: {
+    flex: 1,
+    backgroundColor: '#FFF',
+  },
+
   containerWelcome: {
     flex: 1,
     backgroundColor: '#F5F5DC',
@@ -2950,6 +4181,18 @@ const styles = StyleSheet.create({
     color: '#333',
   },
 
+  inputErroBorda: {
+    borderColor: '#B91C1C',
+    backgroundColor: '#FEF2F2',
+  },
+
+  textoErroCampo: {
+    fontSize: 12,
+    color: '#B91C1C',
+    fontWeight: '600',
+    marginTop: 4,
+  },
+
   inputSenhaWrapper: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -3112,7 +4355,295 @@ const styles = StyleSheet.create({
     color: '#111',
   },
 
-  // TELA AVALIAR PROFISSIONAL
+  scrollApoio: {
+    flex: 1,
+    backgroundColor: '#FFF',
+  },
+
+  contentApoio: {
+    paddingHorizontal: 20,
+    paddingTop: 4,
+    paddingBottom: 24,
+  },
+
+  perguntaApoio: {
+    fontSize: 17,
+    fontWeight: '400',
+    color: '#111',
+    textAlign: 'center',
+    lineHeight: 23,
+    paddingHorizontal: 14,
+    marginBottom: 6,
+  },
+
+  subtituloApoio: {
+    fontSize: 12,
+    fontWeight: '400',
+    color: '#4B5563',
+    textAlign: 'center',
+    marginBottom: 20,
+  },
+
+  cartaoApoio: {
+    borderRadius: 16,
+    paddingHorizontal: 14,
+    paddingVertical: 14,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 14,
+    marginBottom: 14,
+  },
+
+  cartaoApoioAzul: {
+    backgroundColor: '#7A9FB2',
+  },
+
+  cartaoApoioVerde: {
+    backgroundColor: '#199E1F',
+  },
+
+  cartaoApoioDourado: {
+    backgroundColor: '#C5A55A',
+  },
+
+  iconeQuadradoApoio: {
+    width: 60,
+    height: 60,
+    borderRadius: 12,
+    backgroundColor: 'rgba(255, 255, 255, 0.28)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+
+  textosCartaoApoio: {
+    flex: 1,
+  },
+
+  tituloCartaoApoio: {
+    fontSize: 15,
+    fontWeight: '500',
+    color: '#111',
+    letterSpacing: 0.4,
+    marginBottom: 2,
+  },
+
+  descricaoCartaoApoio: {
+    fontSize: 12,
+    fontWeight: '400',
+    color: '#111',
+    lineHeight: 16,
+  },
+
+  rodapeApoio: {
+    fontSize: 12,
+    fontWeight: '400',
+    color: '#4B5563',
+    textAlign: 'center',
+    lineHeight: 17,
+    marginTop: 10,
+  },
+
+  salaApoioContainer: {
+    flex: 1,
+    backgroundColor: '#FAF7F5',
+    paddingHorizontal: 16,
+    paddingTop: 6,
+    paddingBottom: 10,
+  },
+
+  salaApoioHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    backgroundColor: '#FFF',
+    borderRadius: 14,
+    padding: 12,
+    borderWidth: 1,
+    borderColor: '#E5E7EB',
+    marginBottom: 8,
+  },
+
+  badgeModalidadeSala: {
+    width: 42,
+    height: 42,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+
+  salaApoioInfo: {
+    flex: 1,
+  },
+
+  salaApoioTitulo: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: '#111',
+  },
+
+  salaApoioSubtitulo: {
+    fontSize: 12,
+    color: '#4B5563',
+    marginTop: 2,
+  },
+
+  seletorMaesBox: {
+    backgroundColor: '#FFF',
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#E5E7EB',
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    marginBottom: 8,
+  },
+
+  seletorMaesTitulo: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#3E5C5B',
+    marginBottom: 6,
+  },
+
+  seletorMaesVazio: {
+    fontSize: 12,
+    color: '#6B7280',
+  },
+
+  listaMaesChips: {
+    flexDirection: 'row',
+    gap: 8,
+    paddingVertical: 2,
+  },
+
+  chipMaeOnline: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderRadius: 18,
+    backgroundColor: '#F3F4F6',
+    borderWidth: 1,
+    borderColor: '#D1D5DB',
+  },
+
+  chipMaeOnlineAtiva: {
+    backgroundColor: '#7A9FB2',
+    borderColor: '#3E5C5B',
+  },
+
+  pontoOnlineVerde: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+    backgroundColor: '#16A34A',
+  },
+
+  textoChipMaeOnline: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: '#111',
+  },
+
+  textoChipMaeOnlineAtiva: {
+    fontWeight: '700',
+    color: '#111',
+  },
+
+  barraAnonimatoSala: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    backgroundColor: '#EFECE2',
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    marginBottom: 10,
+  },
+
+  textoAnonimatoSala: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: '#3E5C5B',
+    flex: 1,
+  },
+
+  listaMensagensSala: {
+    flex: 1,
+  },
+
+  contentMensagensSala: {
+    gap: 10,
+    paddingBottom: 12,
+  },
+
+  bolhaMensagem: {
+    borderRadius: 14,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    maxWidth: '86%',
+  },
+
+  bolhaMensagemMinha: {
+    alignSelf: 'flex-end',
+    backgroundColor: '#DCFCE7',
+    minWidth: 130,
+  },
+
+  bolhaMensagemOutra: {
+    alignSelf: 'flex-start',
+    backgroundColor: '#FFF',
+    borderWidth: 1,
+    borderColor: '#E5E7EB',
+  },
+
+  cabecalhoMensagemRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+    marginBottom: 2,
+  },
+
+  autorMensagem: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: '#3E5C5B',
+  },
+
+  textoMensagem: {
+    fontSize: 13,
+    color: '#111',
+    lineHeight: 18,
+  },
+
+  linhaEnvioMensagem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginTop: 6,
+  },
+
+  inputMensagemSala: {
+    flex: 1,
+    backgroundColor: '#FFF',
+    borderWidth: 1,
+    borderColor: '#D1D5DB',
+    borderRadius: 14,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    fontSize: 14,
+    color: '#111',
+  },
+
+  btnEnviarMensagemSala: {
+    width: 44,
+    height: 44,
+    borderRadius: 14,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+
   contentAvaliarProfissional: {
     paddingHorizontal: 20,
     paddingTop: 4,
@@ -3260,7 +4791,6 @@ const styles = StyleSheet.create({
     letterSpacing: 0.5,
   },
 
-  // TELA PROFISSIONAIS (LISTA PRINCIPAL)
   contentListaProfissionais: {
     paddingHorizontal: 20,
     paddingTop: 4,
@@ -3383,7 +4913,6 @@ const styles = StyleSheet.create({
     letterSpacing: 0.5,
   },
 
-  // TELA DETALHE PROFISSIONAL
   contentDetalheProfissional: {
     paddingHorizontal: 22,
     paddingTop: 6,
@@ -3569,7 +5098,6 @@ const styles = StyleSheet.create({
     letterSpacing: 0.5,
   },
 
-  // TELA ADICIONAR PROFISSIONAIS E PROFISSIONAIS SALVOS
   scrollProfissionais: {
     flex: 1,
     backgroundColor: '#FFF',
@@ -3616,9 +5144,28 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
 
-  btnExcluirProfissionalSalvo: {
+  acoesCardProfissionalRow: {
     marginTop: 10,
-    alignSelf: 'flex-end',
+    flexDirection: 'row',
+    justifyContent: 'flex-end',
+    gap: 8,
+  },
+
+  btnEditarProfissionalSalvo: {
+    backgroundColor: '#3E5C5B',
+    borderRadius: 10,
+    paddingVertical: 8,
+    paddingHorizontal: 16,
+  },
+
+  btnEditarProfissionalSalvoTexto: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#FFF',
+    letterSpacing: 0.5,
+  },
+
+  btnExcluirProfissionalSalvo: {
     backgroundColor: '#B91C1C',
     borderRadius: 10,
     paddingVertical: 8,
@@ -3838,7 +5385,6 @@ const styles = StyleSheet.create({
     textAlign: 'center',
   },
 
-  // TELA 1: HOME
   scrollHome: {
     flex: 1,
     backgroundColor: '#FAF7F5',
@@ -3879,7 +5425,6 @@ const styles = StyleSheet.create({
     marginBottom: 24,
   },
 
-  // TELA 2: BEM-VINDO! (MÃE ATÍPICA CADASTRADA)
   scrollBemVindo: {
     flex: 1,
     backgroundColor: '#FFF',
@@ -3984,9 +5529,90 @@ const styles = StyleSheet.create({
     aspectRatio: 1,
     backgroundColor: '#D9D9D9',
     borderRadius: 14,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    padding: 8,
   },
 
-  // TELA PERFIL
+  quadradoAcessoRapidoAtivo: {
+    borderWidth: 2,
+    borderColor: '#3E5C5B',
+    backgroundColor: '#E5E7EB',
+  },
+
+  textoAcessoRapido: {
+    fontSize: 11,
+    fontWeight: '600',
+    color: '#111',
+    letterSpacing: 0.4,
+  },
+
+  painelAtalhoRapido: {
+    marginTop: 12,
+    backgroundColor: '#F7F5EE',
+    borderWidth: 1,
+    borderColor: '#D8D2C6',
+    borderRadius: 14,
+    padding: 14,
+    gap: 10,
+  },
+
+  cabecalhoPainelAtalho: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+
+  tituloPainelAtalho: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#3E5C5B',
+    letterSpacing: 0.4,
+  },
+
+  itemGuiaRapido: {
+    backgroundColor: '#FFF',
+    borderRadius: 10,
+    padding: 10,
+    borderWidth: 1,
+    borderColor: '#E5E7EB',
+    gap: 3,
+  },
+
+  tituloItemGuia: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: '#111',
+  },
+
+  textoItemGuia: {
+    fontSize: 12,
+    color: '#374151',
+    lineHeight: 17,
+  },
+
+  textoMensagemRespiro: {
+    fontSize: 13,
+    color: '#111',
+    lineHeight: 19,
+  },
+
+  btnProximaMensagemRespiro: {
+    alignSelf: 'flex-start',
+    backgroundColor: '#7A9FB2',
+    borderRadius: 10,
+    paddingVertical: 8,
+    paddingHorizontal: 12,
+  },
+
+  textoBtnRespiro: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: '#111',
+    letterSpacing: 0.4,
+  },
+
   scrollPerfil: {
     flex: 1,
     backgroundColor: '#FFF',
@@ -4242,7 +5868,6 @@ const styles = StyleSheet.create({
     color: '#FFF',
   },
 
-  // BARRA INFERIOR
   tabBar: {
     flexDirection: 'row',
     justifyContent: 'space-around',
